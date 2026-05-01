@@ -686,6 +686,16 @@ class Sales extends Secure_Controller
      */
     public function postComplete(): string    // TODO: this function is huge.  Probably should be refactored.
     {
+        $expected_token = $this->session->get('sale_complete_token');
+        $received_token = $this->request->getPost('sale_complete_token');
+        
+        $this->session->remove('sale_complete_token');
+        
+        if ($expected_token === null || $received_token === null || !hash_equals($expected_token, $received_token)) {
+            $data['error'] = lang('Sales.duplicate_submission');
+            return $this->_reload($data);
+        }
+        
         $sale_id = $this->sale_lib->get_sale_id();
         $data = [];
         $data['dinner_table'] = $this->sale_lib->get_dinner_table();
@@ -1174,6 +1184,11 @@ class Sales extends Secure_Controller
             $sale_id = NEW_ENTRY;
             $this->session->set('sale_id', NEW_ENTRY);
         }
+        
+        $sale_token = bin2hex(random_bytes(32));
+        $this->session->set('sale_complete_token', $sale_token);
+        $data['sale_complete_token'] = $sale_token;
+        
         $cash_rounding = $this->sale_lib->reset_cash_rounding();
 
         // cash_rounding indicates only that the site is configured for cash rounding

@@ -213,6 +213,7 @@ return [
     "total"                            => "Total",
     "total_tax_exclusive"              => "Tax excluded",
     "transaction_failed"               => "Sales Transaction failed.",
+    "duplicate_submission"             => "Duplicate submission detected. This sale has already been processed.",
     "unable_to_add_item"               => "Item add to Sale failed",
     "unsuccessfully_deleted"           => "Sale(s) delete failed.",
     "unsuccessfully_restored"          => "Sale(s) restore failed.",
