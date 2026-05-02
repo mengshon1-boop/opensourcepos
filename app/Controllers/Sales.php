@@ -686,6 +686,17 @@ class Sales extends Secure_Controller
      */
     public function postComplete(): string    // TODO: this function is huge.  Probably should be refactored.
     {
+        if (!$this->sale_lib->acquire_processing_lock()) {
+            $data['error_message'] = lang('Sales.transaction_failed');
+            return $this->_reload($data);
+        }
+
+        if (!$this->sale_lib->validate_and_mark_token_used()) {
+            $this->sale_lib->release_processing_lock();
+            $data['error_message'] = lang('Sales.transaction_failed');
+            return $this->_reload($data);
+        }
+
         $sale_id = $this->sale_lib->get_sale_id();
         $data = [];
         $data['dinner_table'] = $this->sale_lib->get_dinner_table();
@@ -1175,6 +1186,8 @@ class Sales extends Secure_Controller
             $this->session->set('sale_id', NEW_ENTRY);
         }
         $cash_rounding = $this->sale_lib->reset_cash_rounding();
+
+        $this->sale_lib->generate_submit_token();
 
         // cash_rounding indicates only that the site is configured for cash rounding
         $data['cash_rounding'] = $cash_rounding;
