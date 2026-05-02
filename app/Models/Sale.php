@@ -567,10 +567,23 @@ class Sale extends Model
 
         foreach ($payments as $payment_id => $payment) {
             if (!empty(strstr($payment['payment_type'], lang('Sales.giftcard')))) {
-                // We have a gift card, and we have to deduct the used value from the total value of the card.
-                $splitpayment = explode(':', $payment['payment_type']);    // TODO: this variable doesn't follow our naming conventions.  Probably should be refactored to split_payment.
-                $cur_giftcard_value = $giftcard->get_giftcard_value($splitpayment[1]);    // TODO: this should be refactored to $current_giftcard_value
-                $giftcard->update_giftcard_value($splitpayment[1], $cur_giftcard_value - $payment['payment_amount']);
+                $splitPayment = explode(':', $payment['payment_type']);
+                $giftcardNumber = trim($splitPayment[1] ?? '');
+                $paymentAmount = (float)$payment['payment_amount'];
+
+                if ($paymentAmount > 0) {
+                    $success = $giftcard->debit_giftcard($giftcardNumber, $paymentAmount, $sale_type === SALE_TYPE_RETURN);
+                    if (!$success) {
+                        $this->db->transRollback();
+                        return -1;
+                    }
+                } elseif ($paymentAmount < 0) {
+                    $success = $giftcard->credit_giftcard($giftcardNumber, abs($paymentAmount));
+                    if (!$success) {
+                        $this->db->transRollback();
+                        return -1;
+                    }
+                }
             } elseif (!empty(strstr($payment['payment_type'], lang('Sales.rewards')))) {
                 $cur_rewards_value = $customer->get_info($customer_id)->points;
                 $customer->update_reward_points_value($customer_id, $cur_rewards_value - $payment['payment_amount']);
