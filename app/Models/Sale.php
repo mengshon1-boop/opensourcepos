@@ -529,6 +529,12 @@ class Sale extends Model
         $item_quantity = model(Item_quantity::class);
 
         if ($sale_id != NEW_ENTRY) {
+            $existing_status = $this->get_sale_status($sale_id);
+            if ($existing_status == COMPLETED) {
+                log_message('warning', "Attempted to process already completed suspended sale_id: $sale_id");
+                return $sale_id;
+            }
+            
             $this->clear_suspended_sale_detail($sale_id);
         }
 
@@ -1510,4 +1516,5 @@ class Sale extends Model
             $builder->like('payments.payment_type', lang('Sales.check'));
         }
     }
+
 }
