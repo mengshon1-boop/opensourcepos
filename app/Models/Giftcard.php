@@ -312,6 +312,94 @@ class Giftcard extends Model
     }
 
     /**
+     * Safely deducts amount from gift card with row locking and balance check.
+     * Uses pessimistic locking to prevent race conditions.
+     *
+     * @param string $giftcard_number Gift card number
+     * @param float $amount Amount to deduct (positive value)
+     * @param bool $allow_negative Whether to allow negative balance (for returns)
+     * @return bool True if successful, false if insufficient balance or gift card not found
+     */
+    public function debit_giftcard(string $giftcard_number, float $amount, bool $allow_negative = false): bool
+    {
+        if ($amount <= 0) {
+            return false;
+        }
+
+        $giftcard_id = $this->get_giftcard_id($giftcard_number);
+        if (!$this->exists($giftcard_id)) {
+            return false;
+        }
+
+        $builder = $this->db->table('giftcards');
+        $builder->select('value');
+        $builder->where('giftcard_number', $giftcard_number);
+        $builder->where('deleted', 0);
+        $builder->limit(1);
+        $builder->forUpdate();
+
+        $result = $builder->get();
+        if ($result->getNumRows() !== 1) {
+            return false;
+        }
+
+        $current_value = (float)$result->getRow()->value;
+
+        if (!$allow_negative && $current_value < $amount) {
+            return false;
+        }
+
+        $new_value = $current_value - $amount;
+
+        $builder = $this->db->table('giftcards');
+        $builder->where('giftcard_number', $giftcard_number);
+        $builder->where('deleted', 0);
+
+        return $builder->update(['value' => $new_value]);
+    }
+
+    /**
+     * Safely adds amount to gift card (for returns/refunds).
+     * Uses row locking to prevent race conditions.
+     *
+     * @param string $giftcard_number Gift card number
+     * @param float $amount Amount to add (positive value)
+     * @return bool True if successful, false if gift card not found
+     */
+    public function credit_giftcard(string $giftcard_number, float $amount): bool
+    {
+        if ($amount <= 0) {
+            return false;
+        }
+
+        $giftcard_id = $this->get_giftcard_id($giftcard_number);
+        if (!$this->exists($giftcard_id)) {
+            return false;
+        }
+
+        $builder = $this->db->table('giftcards');
+        $builder->select('value');
+        $builder->where('giftcard_number', $giftcard_number);
+        $builder->where('deleted', 0);
+        $builder->limit(1);
+        $builder->forUpdate();
+
+        $result = $builder->get();
+        if ($result->getNumRows() !== 1) {
+            return false;
+        }
+
+        $current_value = (float)$result->getRow()->value;
+        $new_value = $current_value + $amount;
+
+        $builder = $this->db->table('giftcards');
+        $builder->where('giftcard_number', $giftcard_number);
+        $builder->where('deleted', 0);
+
+        return $builder->update(['value' => $new_value]);
+    }
+
+    /**
      * Determines if a given giftcard_name exists
      */
     public function exists_giftcard_name($giftcard_name): bool
