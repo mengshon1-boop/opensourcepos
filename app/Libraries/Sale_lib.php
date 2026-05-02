@@ -1365,6 +1365,8 @@ class Sale_lib
         $this->empty_payments();
         $this->remove_customer();
         $this->clear_cash_flags();
+        $this->clear_submit_token();
+        $this->release_processing_lock();
     }
 
     /**
@@ -1660,5 +1662,55 @@ class Sale_lib
         $cash_rounding_code = $this->config['cash_rounding_code'];
 
         return Rounding_mode::round_number($cash_rounding_code, (float)$total, $cash_decimals);
+    }
+
+    public function generate_submit_token(): string
+    {
+        $token = bin2hex(random_bytes(16));
+        $this->session->set('sale_submit_token', $token);
+        $this->session->set('sale_submit_token_used', false);
+        return $token;
+    }
+
+    public function get_submit_token(): ?string
+    {
+        return $this->session->get('sale_submit_token');
+    }
+
+    public function validate_and_mark_token_used(): bool
+    {
+        $storedToken = $this->session->get('sale_submit_token');
+        $isUsed = $this->session->get('sale_submit_token_used', false);
+
+        if ($storedToken === null || $isUsed) {
+            return false;
+        }
+
+        $this->session->set('sale_submit_token_used', true);
+        return true;
+    }
+
+    public function clear_submit_token(): void
+    {
+        $this->session->remove('sale_submit_token');
+        $this->session->remove('sale_submit_token_used');
+    }
+
+    public function acquire_processing_lock(): bool
+    {
+        $lockKey = 'sale_processing_lock';
+        $lockTime = $this->session->get($lockKey);
+        
+        if ($lockTime !== null && (time() - $lockTime) < 30) {
+            return false;
+        }
+        
+        $this->session->set($lockKey, time());
+        return true;
+    }
+
+    public function release_processing_lock(): void
+    {
+        $this->session->remove('sale_processing_lock');
     }
 }
