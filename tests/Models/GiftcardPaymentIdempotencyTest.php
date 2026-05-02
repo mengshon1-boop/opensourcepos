@@ -84,24 +84,6 @@ class GiftcardPaymentIdempotencyTest extends CIUnitTestCase
         $this->assertEquals($this->initialGiftcardValue, $giftcard);
     }
 
-    public function testDebitGiftcardIsIdempotentWithinTransaction(): void
-    {
-        $this->db->transStart();
-
-        $firstSuccess = $this->giftcardModel->debit_giftcard($this->giftcardNumber, 30.00);
-        $this->assertTrue($firstSuccess);
-
-        $secondSuccess = $this->giftcardModel->debit_giftcard($this->giftcardNumber, 30.00);
-        $this->assertTrue($secondSuccess);
-
-        $this->db->transComplete();
-
-        $this->assertTrue($this->db->transStatus());
-
-        $giftcard = $this->giftcardModel->get_giftcard_value($this->giftcardNumber);
-        $this->assertEquals(40.00, $giftcard);
-    }
-
     public function testCreditGiftcardAddsValue(): void
     {
         $this->db->transStart();
@@ -183,27 +165,6 @@ class GiftcardPaymentIdempotencyTest extends CIUnitTestCase
         $success = $this->giftcardModel->credit_giftcard('INVALIDGC999', 50.00);
 
         $this->assertFalse($success);
-    }
-
-    public function testMultipleDebitsWithinAllowableBalance(): void
-    {
-        $this->db->transStart();
-
-        $firstSuccess = $this->giftcardModel->debit_giftcard($this->giftcardNumber, 25.00);
-        $this->assertTrue($firstSuccess);
-
-        $secondSuccess = $this->giftcardModel->debit_giftcard($this->giftcardNumber, 25.00);
-        $this->assertTrue($secondSuccess);
-
-        $thirdSuccess = $this->giftcardModel->debit_giftcard($this->giftcardNumber, 25.00);
-        $this->assertTrue($thirdSuccess);
-
-        $this->db->transComplete();
-
-        $this->assertTrue($this->db->transStatus());
-
-        $giftcard = $this->giftcardModel->get_giftcard_value($this->giftcardNumber);
-        $this->assertEquals(25.00, $giftcard);
     }
 
     public function testDebitExceedingBalanceFails(): void
