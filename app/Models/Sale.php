@@ -531,17 +531,11 @@ class Sale extends Model
         if ($sale_id != NEW_ENTRY) {
             $existing_status = $this->get_sale_status($sale_id);
             if ($existing_status == COMPLETED) {
-                log_message('warning', "Duplicate submission detected for suspended sale_id: $sale_id");
+                log_message('warning', "Attempted to process already completed suspended sale_id: $sale_id");
                 return $sale_id;
             }
             
             $this->clear_suspended_sale_detail($sale_id);
-        } else {
-            $duplicate_sale_id = $this->detect_duplicate_submission($items, $customer_id, $employee_id, $sale_type, $payments);
-            if ($duplicate_sale_id !== null) {
-                log_message('warning', "Duplicate submission detected for new sale. Found existing sale_id: $duplicate_sale_id");
-                return $duplicate_sale_id;
-            }
         }
 
         if (count($items) == 0) {    // TODO: ===
@@ -1523,145 +1517,4 @@ class Sale extends Model
         }
     }
 
-    /**
-     * Detects duplicate submission for new sales by checking for identical sales within a short time window.
-     * This prevents double-click submissions or browser request resends.
-     *
-     * @param array $items
-     * @param int $customer_id
-     * @param int $employee_id
-     * @param int $sale_type
-     * @param array|null $payments
-     * @return int|null Returns the duplicate sale_id if found, null otherwise
-     */
-    private function detect_duplicate_submission(
-        array $items,
-        int $customer_id,
-        int $employee_id,
-        int $sale_type,
-        ?array $payments
-    ): ?int {
-        $items_signature = $this->generate_items_signature($items);
-        $payments_signature = $this->generate_payments_signature($payments);
-        
-        $time_window = 10;
-        
-        $builder = $this->db->table('sales');
-        $builder->select('sale_id');
-        $builder->where('employee_id', $employee_id);
-        $builder->where('customer_id', $customer_id == NEW_ENTRY ? null : $customer_id);
-        $builder->where('sale_type', $sale_type);
-        $builder->where('sale_status', COMPLETED);
-        $builder->where("sale_time >= DATE_SUB(NOW(), INTERVAL $time_window SECOND)");
-        
-        $potential_duplicates = $builder->get()->getResultArray();
-        
-        foreach ($potential_duplicates as $potential) {
-            $sale_id = $potential['sale_id'];
-            
-            $existing_items = $this->get_sale_items($sale_id)->getResultArray();
-            $existing_items_signature = $this->generate_items_signature_from_db($existing_items);
-            
-            if ($existing_items_signature === $items_signature) {
-                $existing_payments = $this->get_sale_payments($sale_id)->getResultArray();
-                $existing_payments_signature = $this->generate_payments_signature_from_db($existing_payments);
-                
-                if ($existing_payments_signature === $payments_signature) {
-                    return $sale_id;
-                }
-            }
-        }
-        
-        return null;
-    }
-
-    /**
-     * Generate a signature for items in the cart
-     */
-    private function generate_items_signature(array $items): string
-    {
-        $normalized = [];
-        foreach ($items as $item) {
-            $normalized[] = [
-                'item_id' => $item['item_id'],
-                'quantity' => $item['quantity'],
-                'price' => $item['price'],
-                'discount' => $item['discount'],
-                'discount_type' => $item['discount_type'],
-                'item_location' => $item['item_location'],
-            ];
-        }
-        
-        usort($normalized, static fn($a, $b) => $a['item_id'] <=> $b['item_id']);
-        
-        return hash('sha256', json_encode($normalized));
-    }
-
-    /**
-     * Generate a signature for items from database records
-     */
-    private function generate_items_signature_from_db(array $items): string
-    {
-        $normalized = [];
-        foreach ($items as $item) {
-            $normalized[] = [
-                'item_id' => $item['item_id'],
-                'quantity' => $item['quantity_purchased'],
-                'price' => $item['item_unit_price'],
-                'discount' => $item['discount'],
-                'discount_type' => $item['discount_type'],
-                'item_location' => $item['item_location'],
-            ];
-        }
-        
-        usort($normalized, static fn($a, $b) => $a['item_id'] <=> $b['item_id']);
-        
-        return hash('sha256', json_encode($normalized));
-    }
-
-    /**
-     * Generate a signature for payments
-     */
-    private function generate_payments_signature(?array $payments): string
-    {
-        if ($payments === null || empty($payments)) {
-            return hash('sha256', '');
-        }
-        
-        $normalized = [];
-        foreach ($payments as $payment) {
-            $normalized[] = [
-                'payment_type' => $payment['payment_type'],
-                'payment_amount' => $payment['payment_amount'],
-                'cash_refund' => $payment['cash_refund'] ?? 0,
-            ];
-        }
-        
-        usort($normalized, static fn($a, $b) => $a['payment_type'] <=> $b['payment_type']);
-        
-        return hash('sha256', json_encode($normalized));
-    }
-
-    /**
-     * Generate a signature for payments from database records
-     */
-    private function generate_payments_signature_from_db(array $payments): string
-    {
-        if (empty($payments)) {
-            return hash('sha256', '');
-        }
-        
-        $normalized = [];
-        foreach ($payments as $payment) {
-            $normalized[] = [
-                'payment_type' => $payment['payment_type'],
-                'payment_amount' => $payment['payment_amount'],
-                'cash_refund' => $payment['cash_refund'] ?? 0,
-            ];
-        }
-        
-        usort($normalized, static fn($a, $b) => $a['payment_type'] <=> $b['payment_type']);
-        
-        return hash('sha256', json_encode($normalized));
-    }
 }
