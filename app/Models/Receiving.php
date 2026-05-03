@@ -126,7 +126,7 @@ class Receiving extends Model
             'reference'      => $reference
         ];
 
-        $this->db->transStart(true);
+        $this->db->transStart();
 
         $builder = $this->db->table('receivings');
         if (!$builder->insert($receivings_data)) {
