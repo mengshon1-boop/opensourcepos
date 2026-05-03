@@ -100,16 +100,21 @@ class Receiving extends Model
     /**
      * @throws ReflectionException
      */
-    public function save_value(array $items, int $supplier_id, int $employee_id, string $comment, string $reference, ?string $payment_type, int $receiving_id = NEW_ENTRY): int    // TODO: $receiving_id gets overwritten before it's evaluated. It doesn't make sense to pass this here.
+    public function save_value(array $items, int $supplier_id, int $employee_id, string $comment, string $reference, ?string $payment_type, int $receiving_id = NEW_ENTRY): int
     {
         $attribute = model(Attribute::class);
         $inventory = model('Inventory');
         $item = model(Item::class);
         $item_quantity = model(Item_quantity::class);
+        $stock_location = model(Stock_location::class);
         $supplier = model(Supplier::class);
 
         if (count($items) == 0) {
-            return -1;    // TODO: Replace -1 with a constant
+            return -1;
+        }
+
+        if (!$this->validateReceivingItems($items, $item, $stock_location)) {
+            return -1;
         }
 
         $receivings_data = [
@@ -121,11 +126,13 @@ class Receiving extends Model
             'reference'      => $reference
         ];
 
-        // Run these queries as a transaction, we want to make sure we do all or nothing
-        $this->db->transStart();
+        $this->db->transStart(true);
 
         $builder = $this->db->table('receivings');
-        $builder->insert($receivings_data);
+        if (!$builder->insert($receivings_data)) {
+            $this->db->transRollback();
+            return -1;
+        }
         $receiving_id = $this->db->insertID();
 
         $builder = $this->db->table('receivings_items');
@@ -133,6 +140,11 @@ class Receiving extends Model
         foreach ($items as $line => $item_data) {
             $config = config(OSPOS::class)->settings;
             $cur_item_info = $item->get_info($item_data['item_id']);
+
+            if (!$cur_item_info || empty($cur_item_info->item_id)) {
+                $this->db->transRollback();
+                return -1;
+            }
 
             $receivings_items_data = [
                 'receiving_id'       => $receiving_id,
@@ -149,18 +161,22 @@ class Receiving extends Model
                 'item_location'      => $item_data['item_location']
             ];
 
-            $builder->insert($receivings_items_data);
+            if (!$builder->insert($receivings_items_data)) {
+                $this->db->transRollback();
+                return -1;
+            }
 
             $items_received = $item_data['receiving_quantity'] != 0 ? $item_data['quantity'] * $item_data['receiving_quantity'] : $item_data['quantity'];
 
-            // Update cost price, if changed AND is set in config as wanted
             if ($cur_item_info->cost_price != $item_data['price'] && $config['receiving_calculate_average_price']) {
-                $item->change_cost_price($item_data['item_id'], $items_received, $item_data['price'], $cur_item_info->cost_price);
+                if (!$item->change_cost_price($item_data['item_id'], $items_received, $item_data['price'], $cur_item_info->cost_price)) {
+                    $this->db->transRollback();
+                    return -1;
+                }
             }
 
-            // Update stock quantity
             $item_quantity_value = $item_quantity->get_item_quantity($item_data['item_id'], $item_data['item_location']);
-            $item_quantity->save_value(
+            if (!$item_quantity->save_value(
                 [
                     'quantity'    => $item_quantity_value->quantity + $items_received,
                     'item_id'     => $item_data['item_id'],
@@ -168,7 +184,10 @@ class Receiving extends Model
                 ],
                 $item_data['item_id'],
                 $item_data['item_location']
-            );
+            )) {
+                $this->db->transRollback();
+                return -1;
+            }
 
             $recv_remarks = 'RECV ' . $receiving_id;
             $inv_data = [
@@ -180,13 +199,57 @@ class Receiving extends Model
                 'trans_inventory' => $items_received
             ];
 
-            $inventory->insert($inv_data, false);
+            if (!$inventory->insert($inv_data, false)) {
+                $this->db->transRollback();
+                return -1;
+            }
+
             $attribute->copy_attribute_links($item_data['item_id'], 'receiving_id', $receiving_id);
         }
 
         $this->db->transComplete();
 
         return $this->db->transStatus() ? $receiving_id : -1;
+    }
+
+    /**
+     * Validate receiving items before saving
+     *
+     * @param array $items
+     * @param Item $item
+     * @param Stock_location $stock_location
+     * @return bool
+     */
+    protected function validateReceivingItems(array $items, Item $item, Stock_location $stock_location): bool
+    {
+        foreach ($items as $item_data) {
+            if (!isset($item_data['item_id']) || !is_numeric($item_data['item_id'])) {
+                return false;
+            }
+
+            $cur_item_info = $item->get_info($item_data['item_id']);
+            if (!$cur_item_info || empty($cur_item_info->item_id)) {
+                return false;
+            }
+
+            if (!isset($item_data['item_location']) || !is_numeric($item_data['item_location'])) {
+                return false;
+            }
+
+            if (!$stock_location->exists($item_data['item_location'])) {
+                return false;
+            }
+
+            if (!isset($item_data['quantity']) || !is_numeric($item_data['quantity'])) {
+                return false;
+            }
+
+            if (!isset($item_data['receiving_quantity']) || !is_numeric($item_data['receiving_quantity'])) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
 
