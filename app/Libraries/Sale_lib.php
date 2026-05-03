@@ -389,6 +389,38 @@ class Sale_lib
     }
 
     /**
+     * Gets the original sale ID for return sales
+     * Used to link return sale to original sale for precise reward points reversion
+     *
+     * @return int|null
+     */
+    public function get_original_sale_id(): ?int
+    {
+        return $this->session->get('original_sale_id');
+    }
+
+    /**
+     * Sets the original sale ID for return sales
+     *
+     * @param int $original_sale_id
+     * @return void
+     */
+    public function set_original_sale_id(int $original_sale_id): void
+    {
+        $this->session->set('original_sale_id', $original_sale_id);
+    }
+
+    /**
+     * Clears the original sale ID
+     *
+     * @return void
+     */
+    public function clear_original_sale_id(): void
+    {
+        $this->session->remove('original_sale_id');
+    }
+
+    /**
      * @return bool
      */
     public function is_sale_by_receipt_mode(): bool    // TODO: This function is not called anywhere in the code.
@@ -1246,12 +1278,13 @@ class Sale_lib
      */
     public function return_entire_sale(string $receipt_sale_id): void
     {
-        // POS #
         $pieces = explode(' ', $receipt_sale_id);
         $sale_id = $pieces[1];
 
         $this->empty_cart();
         $this->remove_customer();
+
+        $this->set_original_sale_id((int)$sale_id);
 
         foreach ($this->sale->get_sale_items_ordered($sale_id)->getResult() as $row) {
             $this->add_item($row->item_id, $row->item_location, -$row->quantity_purchased, $row->discount, $row->discount_type, PRICE_MODE_STANDARD, null, null, $row->item_unit_price, $row->description, $row->serialnumber, null, true);
