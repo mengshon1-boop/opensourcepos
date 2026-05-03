@@ -1375,6 +1375,15 @@ class Sale extends Model
         $config = config(OSPOS::class)->settings;
 
         if (!empty($customer_id) && $config['customer_reward_enable']) {
+            $session = session();
+            $original_sale_id = $session->get('original_sale_id');
+
+            if ($original_sale_id !== null && $total_amount < 0) {
+                $this->process_return_rewards($customer_id, $sale_id, $original_sale_id, $total_amount);
+                $session->remove('original_sale_id');
+                return;
+            }
+
             $customer = model(Customer::class);
             $customer_rewards = model(Customer_rewards::class);
             $rewards = model(Rewards::class);
@@ -1400,6 +1409,100 @@ class Sale extends Model
                 $rewards->save_value($rewards_data);
             }
         }
+    }
+
+    /**
+     * Processes reward points for return sales
+     * Reverts points from original sale based on return amount
+     *
+     * @param int $customer_id
+     * @param int $return_sale_id
+     * @param int $original_sale_id
+     * @param float $return_amount (should be negative)
+     * @return void
+     */
+    private function process_return_rewards(int $customer_id, int $return_sale_id, int $original_sale_id, float $return_amount): void
+    {
+        $customer = model(Customer::class);
+        $rewards = model(Rewards::class);
+
+        $original_reward = $rewards->get_by_sale_id($original_sale_id);
+
+        if ($original_reward === null) {
+            return;
+        }
+
+        $original_earned = floatval($original_reward->earned);
+        $original_used = floatval($original_reward->used);
+
+        if ($original_earned == 0 && $original_used == 0) {
+            return;
+        }
+
+        $original_total = $this->get_sale_total($original_sale_id);
+        $return_abs_amount = abs($return_amount);
+
+        $return_ratio = 1.0;
+        if ($original_total > 0 && $return_abs_amount < $original_total) {
+            $return_ratio = $return_abs_amount / $original_total;
+        }
+
+        $points_to_revert = $original_earned * $return_ratio;
+        $points_to_return = $original_used * $return_ratio;
+
+        if ($points_to_revert == 0 && $points_to_return == 0) {
+            return;
+        }
+
+        $current_points = $customer->get_info($customer_id)->points;
+        $current_points = ($current_points == null ? 0 : $current_points);
+
+        $new_points = $current_points - $points_to_revert + $points_to_return;
+
+        if ($new_points < 0) {
+            $new_points = 0;
+        }
+
+        $customer->update_reward_points_value($customer_id, $new_points);
+
+        if ($return_ratio >= 1.0) {
+            $rewards->delete_by_sale_id($original_sale_id);
+        } else {
+            $remaining_earned = $original_earned - $points_to_revert;
+            $remaining_used = $original_used - $points_to_return;
+
+            $builder = $this->db->table('sales_reward_points');
+            $builder->where('sale_id', $original_sale_id);
+            $builder->update([
+                'earned' => $remaining_earned,
+                'used' => $remaining_used
+            ]);
+        }
+
+        $return_rewards_data = [
+            'sale_id' => $return_sale_id,
+            'earned' => -$points_to_revert,
+            'used' => -$points_to_return
+        ];
+
+        $rewards->save_value($return_rewards_data);
+    }
+
+    /**
+     * Gets the total amount of a sale from sales_payments
+     *
+     * @param int $sale_id
+     * @return float
+     */
+    public function get_sale_total(int $sale_id): float
+    {
+        $builder = $this->db->table('sales_payments');
+        $builder->select('SUM(payment_amount - cash_refund) as total');
+        $builder->where('sale_id', $sale_id);
+
+        $result = $builder->get()->getRow();
+
+        return floatval($result->total ?? 0);
     }
 
     /**
