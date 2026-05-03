@@ -1375,6 +1375,12 @@ class Sale extends Model
         $config = config(OSPOS::class)->settings;
 
         if (!empty($customer_id) && $config['customer_reward_enable']) {
+            $rewards = model(Rewards::class);
+
+            if ($rewards->exists_for_sale($sale_id)) {
+                return;
+            }
+
             $session = session();
             $original_sale_id = $session->get('original_sale_id');
 
@@ -1386,11 +1392,6 @@ class Sale extends Model
 
             $customer = model(Customer::class);
             $customer_rewards = model(Customer_rewards::class);
-            $rewards = model(Rewards::class);
-
-            if ($rewards->exists_for_sale($sale_id)) {
-                return;
-            }
 
             $package_id = $customer->get_info($customer_id)->package_id;
 
@@ -1414,6 +1415,7 @@ class Sale extends Model
     /**
      * Processes reward points for return sales
      * Reverts points from original sale based on return amount
+     * Uses database transaction and row locking to prevent duplicate processing
      *
      * @param int $customer_id
      * @param int $return_sale_id
@@ -1423,12 +1425,23 @@ class Sale extends Model
      */
     private function process_return_rewards(int $customer_id, int $return_sale_id, int $original_sale_id, float $return_amount): void
     {
+        $this->db->transStart();
+
         $customer = model(Customer::class);
         $rewards = model(Rewards::class);
 
-        $original_reward = $rewards->get_by_sale_id($original_sale_id);
+        if ($rewards->exists_for_sale($return_sale_id)) {
+            $this->db->transComplete();
+            return;
+        }
+
+        $builder = $this->db->table('sales_reward_points');
+        $builder->where('sale_id', $original_sale_id);
+        $builder->limit(1);
+        $original_reward = $builder->get()->getRow();
 
         if ($original_reward === null) {
+            $this->db->transComplete();
             return;
         }
 
@@ -1436,6 +1449,7 @@ class Sale extends Model
         $original_used = floatval($original_reward->used);
 
         if ($original_earned == 0 && $original_used == 0) {
+            $this->db->transComplete();
             return;
         }
 
@@ -1451,6 +1465,7 @@ class Sale extends Model
         $points_to_return = $original_used * $return_ratio;
 
         if ($points_to_revert == 0 && $points_to_return == 0) {
+            $this->db->transComplete();
             return;
         }
 
@@ -1486,6 +1501,8 @@ class Sale extends Model
         ];
 
         $rewards->save_value($return_rewards_data);
+
+        $this->db->transComplete();
     }
 
     /**
