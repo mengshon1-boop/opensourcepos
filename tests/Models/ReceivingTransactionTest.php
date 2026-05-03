@@ -11,6 +11,7 @@ use App\Models\Supplier;
 use App\Models\Inventory;
 use App\Models\Item_quantity;
 use CodeIgniter\Config\Services;
+use CodeIgniter\Database\Exceptions\DatabaseException;
 
 class ReceivingTransactionTest extends CIUnitTestCase
 {
@@ -27,6 +28,7 @@ class ReceivingTransactionTest extends CIUnitTestCase
     protected $supplier;
     protected $inventory;
     protected $itemQuantity;
+    protected $db;
 
     protected function setUp(): void
     {
@@ -38,6 +40,7 @@ class ReceivingTransactionTest extends CIUnitTestCase
         $this->supplier       = model(Supplier::class);
         $this->inventory      = model(Inventory::class);
         $this->itemQuantity   = model(Item_quantity::class);
+        $this->db             = \Config\Database::connect();
 
         $session = Services::session();
         $session->set('person_id', 1);
@@ -85,6 +88,14 @@ class ReceivingTransactionTest extends CIUnitTestCase
         return $itemId;
     }
 
+    protected function getReceivingById(int $receivingId): ?object
+    {
+        $builder = $this->db->table('receivings');
+        $builder->where('receiving_id', $receivingId);
+        $result = $builder->get()->getRow();
+        return $result ?: null;
+    }
+
     protected function getReceivingItems(int $receivingId): array
     {
         $builder = $this->db->table('receivings_items');
@@ -98,6 +109,33 @@ class ReceivingTransactionTest extends CIUnitTestCase
         $builder->where('trans_comment', $comment);
         return $builder->get()->getResultArray();
     }
+
+    protected function getAllReceivings(): array
+    {
+        $builder = $this->db->table('receivings');
+        return $builder->get()->getResultArray();
+    }
+
+    protected function getAllReceivingsItems(): array
+    {
+        $builder = $this->db->table('receivings_items');
+        return $builder->get()->getResultArray();
+    }
+
+    protected function getAllInventory(): array
+    {
+        $builder = $this->db->table('inventory');
+        return $builder->get()->getResultArray();
+    }
+
+    protected function assertNoPartialData(string $message = ''): void
+    {
+        $this->assertCount(0, $this->getAllReceivings(), 'receivings 表不应该有残留数据: ' . $message);
+        $this->assertCount(0, $this->getAllReceivingsItems(), 'receivings_items 表不应该有残留数据: ' . $message);
+        $this->assertCount(0, $this->getAllInventory(), 'inventory 表不应该有残留数据: ' . $message);
+    }
+
+    // ========== 正常收货场景 ==========
 
     public function testNormalReceiving_SavesAllDataCorrectly(): void
     {
@@ -123,23 +161,26 @@ class ReceivingTransactionTest extends CIUnitTestCase
 
         $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Test comment', 'REF001', 'cash');
 
-        $this->assertGreaterThan(0, $receivingId, 'Receiving should be saved successfully');
+        $this->assertGreaterThan(0, $receivingId, 'Receiving 应该保存成功');
 
-        $builder = $this->db->table('receivings');
-        $builder->where('receiving_id', $receivingId);
-        $receiving = $builder->get()->getRow();
-        $this->assertNotNull($receiving, 'Receiving record should exist');
+        $receiving = $this->getReceivingById($receivingId);
+        $this->assertNotNull($receiving, 'Receiving 记录应该存在');
+        $this->assertEquals('REF001', $receiving->reference);
 
         $receivingItems = $this->getReceivingItems($receivingId);
-        $this->assertCount(1, $receivingItems, 'Should have 1 receiving item');
+        $this->assertCount(1, $receivingItems, '应该有 1 条 receiving_item');
+        $this->assertEquals($itemId, $receivingItems[0]['item_id']);
+        $this->assertEquals(5, $receivingItems[0]['quantity_purchased']);
 
         $inventoryRecords = $this->getInventoryRecords('RECV ' . $receivingId);
-        $this->assertCount(1, $inventoryRecords, 'Should have 1 inventory record');
-        $this->assertEquals(5, $inventoryRecords[0]['trans_inventory'], 'Inventory should be increased by 5');
+        $this->assertCount(1, $inventoryRecords, '应该有 1 条 inventory 记录');
+        $this->assertEquals(5, $inventoryRecords[0]['trans_inventory']);
 
         $itemQty = $this->itemQuantity->get_item_quantity($itemId, $locationId);
-        $this->assertEquals(5, $itemQty->quantity, 'Item quantity should be 5');
+        $this->assertEquals(5, $itemQty->quantity, '商品库存应该是 5');
     }
+
+    // ========== 供应商退货场景 ==========
 
     public function testSupplierReturn_WithNegativeQuantity_UpdatesInventoryCorrectly(): void
     {
@@ -168,17 +209,19 @@ class ReceivingTransactionTest extends CIUnitTestCase
 
         $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Return test', 'RET001', 'cash');
 
-        $this->assertGreaterThan(0, $receivingId, 'Return receiving should be saved successfully');
+        $this->assertGreaterThan(0, $receivingId, '退货 Receiving 应该保存成功');
 
         $inventoryRecords = $this->getInventoryRecords('RECV ' . $receivingId);
-        $this->assertCount(1, $inventoryRecords, 'Should have 1 inventory record');
-        $this->assertEquals(-3, $inventoryRecords[0]['trans_inventory'], 'Inventory should be decreased by 3');
+        $this->assertCount(1, $inventoryRecords, '应该有 1 条 inventory 记录');
+        $this->assertEquals(-3, $inventoryRecords[0]['trans_inventory'], '库存应该减少 3');
 
         $itemQty = $this->itemQuantity->get_item_quantity($itemId, $locationId);
-        $this->assertEquals(7, $itemQty->quantity, 'Item quantity should be 7 (10 - 3)');
+        $this->assertEquals(7, $itemQty->quantity, '商品库存应该是 7 (10 - 3)');
     }
 
-    public function testSaveValue_WithInvalidLocationId_RollsBackTransaction(): void
+    // ========== 无效库存位置场景 - 验证所有表都无残留 ==========
+
+    public function testSaveValue_WithInvalidLocationId_RollsBackAllTables(): void
     {
         $itemId = $this->createTestItem(['name' => 'Invalid Location Item']);
         $employeeId = 1;
@@ -200,84 +243,19 @@ class ReceivingTransactionTest extends CIUnitTestCase
             ],
         ];
 
-        $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Test invalid location', 'INV001', 'cash');
+        $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Test invalid location', 'INVLOC001', 'cash');
 
-        $this->assertEquals(-1, $receivingId, 'Should return -1 for invalid location');
+        $this->assertEquals(-1, $receivingId, '无效位置应该返回 -1');
 
-        $builder = $this->db->table('receivings');
-        $builder->where('reference', 'INV001');
-        $receivings = $builder->get()->getResultArray();
-        $this->assertCount(0, $receivings, 'No receiving should be saved');
+        $this->assertNoPartialData('无效库存位置场景');
 
-        $inventoryBuilder = $this->db->table('inventory');
-        $inventoryBuilder->like('trans_comment', 'INV001');
-        $inventoryRecords = $inventoryBuilder->get()->getResultArray();
-        $this->assertCount(0, $inventoryRecords, 'No inventory records should be saved');
+        $itemQty = $this->itemQuantity->get_item_quantity($itemId, 1);
+        $this->assertEquals(0, $itemQty->quantity, '商品原始库存不应该被修改');
     }
 
-    public function testSaveValue_WithMultipleItems_OneFails_RollsBackAll(): void
-    {
-        $itemId1 = $this->createTestItem(['name' => 'First Item', 'item_number' => 'MULTI001']);
-        $itemId2 = $this->createTestItem(['name' => 'Second Item', 'item_number' => 'MULTI002']);
-        $employeeId = 1;
-        $supplierId = -1;
-        $validLocationId = 1;
-        $invalidLocationId = 999999;
+    // ========== 不存在的商品场景 ==========
 
-        $items = [
-            0 => [
-                'item_id'           => $itemId1,
-                'line'              => 0,
-                'description'       => 'First Item',
-                'serialnumber'      => '',
-                'quantity'          => 5,
-                'receiving_quantity' => 1,
-                'discount'          => 0,
-                'discount_type'     => 0,
-                'price'             => 10.00,
-                'item_location'     => $validLocationId,
-            ],
-            1 => [
-                'item_id'           => $itemId2,
-                'line'              => 1,
-                'description'       => 'Second Item',
-                'serialnumber'      => '',
-                'quantity'          => 3,
-                'receiving_quantity' => 1,
-                'discount'          => 0,
-                'discount_type'     => 0,
-                'price'             => 15.00,
-                'item_location'     => $invalidLocationId,
-            ],
-        ];
-
-        $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Multi-item test', 'MULTI001', 'cash');
-
-        $this->assertEquals(-1, $receivingId, 'Should return -1 when second item fails');
-
-        $builder = $this->db->table('receivings');
-        $builder->where('reference', 'MULTI001');
-        $receivings = $builder->get()->getResultArray();
-        $this->assertCount(0, $receivings, 'No receiving should be saved');
-
-        $itemQty1 = $this->itemQuantity->get_item_quantity($itemId1, $validLocationId);
-        $this->assertEquals(0, $itemQty1->quantity, 'First item quantity should remain unchanged');
-
-        $itemQty2 = $this->itemQuantity->get_item_quantity($itemId2, $validLocationId);
-        $this->assertEquals(0, $itemQty2->quantity, 'Second item quantity should remain unchanged');
-    }
-
-    public function testSaveValue_WithEmptyItems_ReturnsNegativeOne(): void
-    {
-        $employeeId = 1;
-        $supplierId = -1;
-
-        $receivingId = $this->receiving->save_value([], $supplierId, $employeeId, 'Empty test', 'EMPTY001', 'cash');
-
-        $this->assertEquals(-1, $receivingId, 'Should return -1 for empty items array');
-    }
-
-    public function testSaveValue_WithNonExistentItem_RollsBackTransaction(): void
+    public function testSaveValue_WithNonExistentItem_RollsBackAllTables(): void
     {
         $nonExistentItemId = 999999;
         $employeeId = 1;
@@ -301,11 +279,161 @@ class ReceivingTransactionTest extends CIUnitTestCase
 
         $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Non-existent item test', 'NOITEM001', 'cash');
 
-        $this->assertEquals(-1, $receivingId, 'Should return -1 for non-existent item');
+        $this->assertEquals(-1, $receivingId, '不存在商品应该返回 -1');
 
-        $builder = $this->db->table('receivings');
-        $builder->where('reference', 'NOITEM001');
-        $receivings = $builder->get()->getResultArray();
-        $this->assertCount(0, $receivings, 'No receiving should be saved');
+        $this->assertNoPartialData('不存在商品场景');
+    }
+
+    // ========== 非法数量格式场景 ==========
+
+    public function testSaveValue_WithInvalidQuantityFormat_RollsBackAllTables(): void
+    {
+        $itemId = $this->createTestItem(['name' => 'Invalid Quantity Item']);
+        $employeeId = 1;
+        $supplierId = -1;
+        $locationId = 1;
+
+        $items = [
+            0 => [
+                'item_id'           => $itemId,
+                'line'              => 0,
+                'description'       => 'Invalid Quantity Item',
+                'serialnumber'      => '',
+                'quantity'          => 'invalid',
+                'receiving_quantity' => 1,
+                'discount'          => 0,
+                'discount_type'     => 0,
+                'price'             => 10.00,
+                'item_location'     => $locationId,
+            ],
+        ];
+
+        $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Invalid quantity test', 'INVQTY001', 'cash');
+
+        $this->assertEquals(-1, $receivingId, '非法数量应该返回 -1');
+
+        $this->assertNoPartialData('非法数量格式场景');
+
+        $itemQty = $this->itemQuantity->get_item_quantity($itemId, $locationId);
+        $this->assertEquals(0, $itemQty->quantity, '商品库存不应该被修改');
+    }
+
+    // ========== 真正的中途失败场景 - 使用相同 line 号触发主键冲突 ==========
+
+    public function testSaveValue_MidTransactionFailure_DuplicateLine_RollsBackAllData(): void
+    {
+        $itemId1 = $this->createTestItem(['name' => 'First Item', 'item_number' => 'MIDFAIL001']);
+        $itemId2 = $this->createTestItem(['name' => 'Second Item', 'item_number' => 'MIDFAIL002']);
+        $employeeId = 1;
+        $supplierId = -1;
+        $validLocationId = 1;
+
+        $initialQty1 = $this->itemQuantity->get_item_quantity($itemId1, $validLocationId);
+        $initialQty2 = $this->itemQuantity->get_item_quantity($itemId2, $validLocationId);
+
+        $items = [
+            0 => [
+                'item_id'           => $itemId1,
+                'line'              => 0,
+                'description'       => 'First Item',
+                'serialnumber'      => '',
+                'quantity'          => 5,
+                'receiving_quantity' => 1,
+                'discount'          => 0,
+                'discount_type'     => 0,
+                'price'             => 10.00,
+                'item_location'     => $validLocationId,
+            ],
+            1 => [
+                'item_id'           => $itemId2,
+                'line'              => 0,
+                'description'       => 'Second Item',
+                'serialnumber'      => '',
+                'quantity'          => 3,
+                'receiving_quantity' => 1,
+                'discount'          => 0,
+                'discount_type'     => 0,
+                'price'             => 15.00,
+                'item_location'     => $validLocationId,
+            ],
+        ];
+
+        $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Mid-failure test', 'MIDFAIL001', 'cash');
+
+        $this->assertEquals(-1, $receivingId, '重复 line 号应该导致保存失败，返回 -1');
+
+        $this->assertNoPartialData('中途失败场景（重复 line 号）');
+
+        $finalQty1 = $this->itemQuantity->get_item_quantity($itemId1, $validLocationId);
+        $finalQty2 = $this->itemQuantity->get_item_quantity($itemId2, $validLocationId);
+
+        $this->assertEquals($initialQty1->quantity, $finalQty1->quantity, '第一个商品的 item_quantities 不应该被修改');
+        $this->assertEquals($initialQty2->quantity, $finalQty2->quantity, '第二个商品的 item_quantities 不应该被修改');
+    }
+
+    // ========== 空商品数组场景 ==========
+
+    public function testSaveValue_WithEmptyItems_ReturnsNegativeOne(): void
+    {
+        $employeeId = 1;
+        $supplierId = -1;
+
+        $receivingId = $this->receiving->save_value([], $supplierId, $employeeId, 'Empty test', 'EMPTY001', 'cash');
+
+        $this->assertEquals(-1, $receivingId, '空商品数组应该返回 -1');
+        $this->assertNoPartialData('空商品数组场景');
+    }
+
+    // ========== 多商品正常保存场景 ==========
+
+    public function testSaveValue_MultipleItems_AllValid_SavesSuccessfully(): void
+    {
+        $itemId1 = $this->createTestItem(['name' => 'Multi Item 1', 'item_number' => 'MULTI001']);
+        $itemId2 = $this->createTestItem(['name' => 'Multi Item 2', 'item_number' => 'MULTI002']);
+        $employeeId = 1;
+        $supplierId = -1;
+        $locationId = 1;
+
+        $items = [
+            0 => [
+                'item_id'           => $itemId1,
+                'line'              => 0,
+                'description'       => 'Multi Item 1',
+                'serialnumber'      => '',
+                'quantity'          => 5,
+                'receiving_quantity' => 1,
+                'discount'          => 0,
+                'discount_type'     => 0,
+                'price'             => 10.00,
+                'item_location'     => $locationId,
+            ],
+            1 => [
+                'item_id'           => $itemId2,
+                'line'              => 1,
+                'description'       => 'Multi Item 2',
+                'serialnumber'      => '',
+                'quantity'          => 3,
+                'receiving_quantity' => 1,
+                'discount'          => 0,
+                'discount_type'     => 0,
+                'price'             => 15.00,
+                'item_location'     => $locationId,
+            ],
+        ];
+
+        $receivingId = $this->receiving->save_value($items, $supplierId, $employeeId, 'Multi-item test', 'MULTI001', 'cash');
+
+        $this->assertGreaterThan(0, $receivingId, '多商品应该保存成功');
+
+        $receivingItems = $this->getReceivingItems($receivingId);
+        $this->assertCount(2, $receivingItems, '应该有 2 条 receiving_item');
+
+        $inventoryRecords = $this->getInventoryRecords('RECV ' . $receivingId);
+        $this->assertCount(2, $inventoryRecords, '应该有 2 条 inventory 记录');
+
+        $itemQty1 = $this->itemQuantity->get_item_quantity($itemId1, $locationId);
+        $itemQty2 = $this->itemQuantity->get_item_quantity($itemId2, $locationId);
+        $this->assertEquals(5, $itemQty1->quantity, '商品1库存应该是 5');
+        $this->assertEquals(3, $itemQty2->quantity, '商品2库存应该是 3');
     }
 }
