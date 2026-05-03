@@ -819,6 +819,13 @@ class Sale extends Model
             }
         }
 
+        $sale_info = $this->get_info($sale_id)->getRow();
+        $customer_id = $sale_info->customer_id ?? null;
+
+        if (!empty($customer_id)) {
+            $this->revert_customer_rewards($customer_id, $sale_id);
+        }
+
         $this->update_sale_status($sale_id, CANCELED);
 
         // Execute transaction
@@ -1372,6 +1379,10 @@ class Sale extends Model
             $customer_rewards = model(Customer_rewards::class);
             $rewards = model(Rewards::class);
 
+            if ($rewards->exists_for_sale($sale_id)) {
+                return;
+            }
+
             $package_id = $customer->get_info($customer_id)->package_id;
 
             if (!empty($package_id)) {
@@ -1389,6 +1400,54 @@ class Sale extends Model
                 $rewards->save_value($rewards_data);
             }
         }
+    }
+
+    /**
+     * Reverts customer rewards for a sale
+     * Used when deleting a sale or processing a return
+     *
+     * @param int $customer_id
+     * @param int $sale_id
+     */
+    public function revert_customer_rewards(int $customer_id, int $sale_id): bool
+    {
+        $config = config(OSPOS::class)->settings;
+
+        if (empty($customer_id) || !$config['customer_reward_enable']) {
+            return true;
+        }
+
+        $customer = model(Customer::class);
+        $rewards = model(Rewards::class);
+
+        $reward_record = $rewards->get_by_sale_id($sale_id);
+
+        if ($reward_record === null) {
+            return true;
+        }
+
+        $points_earned = floatval($reward_record->earned);
+        $points_used = floatval($reward_record->used);
+
+        if ($points_earned == 0 && $points_used == 0) {
+            $rewards->delete_by_sale_id($sale_id);
+            return true;
+        }
+
+        $current_points = $customer->get_info($customer_id)->points;
+        $current_points = ($current_points == null ? 0 : $current_points);
+
+        $new_points = $current_points - $points_earned + $points_used;
+
+        if ($new_points < 0) {
+            $new_points = 0;
+        }
+
+        $customer->update_reward_points_value($customer_id, $new_points);
+
+        $rewards->delete_by_sale_id($sale_id);
+
+        return true;
     }
 
     /**
