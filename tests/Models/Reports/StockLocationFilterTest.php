@@ -418,9 +418,13 @@ class StockLocationFilterTest extends CIUnitTestCase
         echo "  Summary subtotal: " . ($summaryB['subtotal'] ?? 'N/A') . "\n";
         echo "  Summary total: " . ($summaryB['total'] ?? 'N/A') . "\n";
 
-        $this->assertGreaterThan(0, $summaryAll['subtotal'] ?? 0, 'All locations should have sales');
-        $this->assertGreaterThan(0, $summaryA['subtotal'] ?? 0, 'Location A should have sales');
-        $this->assertGreaterThan(0, $summaryB['subtotal'] ?? 0, 'Location B should have sales');
+        $subtotalAll = $summaryAll['subtotal'] ?? 0;
+        $subtotalA = $summaryA['subtotal'] ?? 0;
+        $subtotalB = $summaryB['subtotal'] ?? 0;
+
+        $this->assertEquals(800, $subtotalAll, 'All locations subtotal should be 800 (500+300)');
+        $this->assertEquals(500, $subtotalA, 'Location A subtotal should be 500');
+        $this->assertEquals(300, $subtotalB, 'Location B subtotal should be 300');
 
         echo "\n=== Summary_sales Location Filter Test Complete ===\n";
     }
@@ -633,16 +637,25 @@ class StockLocationFilterTest extends CIUnitTestCase
         echo "  Summary total_quantity: " . ($summaryB['total_quantity'] ?? 'N/A') . "\n";
         echo "  Summary total_inventory_value: " . ($summaryB['total_inventory_value'] ?? 'N/A') . "\n";
 
-        $qtyAll = $summaryAll['total_quantity'] ?? 0;
-        $qtyA = $summaryA['total_quantity'] ?? 0;
-        $qtyB = $summaryB['total_quantity'] ?? 0;
+        $testItemQtyA = 0;
+        $testItemQtyB = 0;
+        foreach ($dataA as $row) {
+            if (isset($row['item_name']) && $row['item_name'] === 'Test Product for Location Filter') {
+                $testItemQtyA = $row['quantity'] ?? 0;
+            }
+        }
+        foreach ($dataB as $row) {
+            if (isset($row['item_name']) && $row['item_name'] === 'Test Product for Location Filter') {
+                $testItemQtyB = $row['quantity'] ?? 0;
+            }
+        }
 
-        echo "\n=== Quantity Verification ===\n";
-        echo "  Expected: All = 80+ (50+30 + default stock), Location A = 50+, Location B = 30+\n";
-        echo "  Actual: All = $qtyAll, Location A = $qtyA, Location B = $qtyB\n";
+        echo "\n=== Quantity Verification (Test Item Only) ===\n";
+        echo "  Expected: Location A = 50, Location B = 30\n";
+        echo "  Actual: Location A = $testItemQtyA, Location B = $testItemQtyB\n";
 
-        $this->assertGreaterThanOrEqual(50, $qtyA, 'Location A should have at least 50 quantity');
-        $this->assertGreaterThanOrEqual(30, $qtyB, 'Location B should have at least 30 quantity');
+        $this->assertEquals(50, $testItemQtyA, 'Test item Location A should have quantity 50');
+        $this->assertEquals(30, $testItemQtyB, 'Test item Location B should have quantity 30');
 
         echo "\n=== Inventory_summary Location Filter Test Complete ===\n";
     }
@@ -716,11 +729,12 @@ class StockLocationFilterTest extends CIUnitTestCase
         $totalB = $summaryB['total'] ?? 0;
 
         echo "\n=== Receivings Total Amount Verification ===\n";
-        echo "  Expected: Location A = 1000 (10 items * $100), Location B = 500 (5 items * $100)\n";
+        echo "  Expected: All = 1500 (1000+500), Location A = 1000, Location B = 500\n";
         echo "  Actual: All = $totalAll, Location A = $totalA, Location B = $totalB\n";
 
-        $this->assertGreaterThan(0, $totalA, 'Location A should have receiving total');
-        $this->assertGreaterThan(0, $totalB, 'Location B should have receiving total');
+        $this->assertEquals(1500, $totalAll, 'All locations total should be 1500 (1000+500)');
+        $this->assertEquals(1000, $totalA, 'Location A total should be 1000 (10 items * $100)');
+        $this->assertEquals(500, $totalB, 'Location B total should be 500 (5 items * $100)');
 
         echo "\n=== Detailed_receivings Location Filter Test Complete ===\n";
     }
