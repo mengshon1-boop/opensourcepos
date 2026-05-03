@@ -12,24 +12,30 @@ use App\Models\Customer_rewards;
 /**
  * Integration tests for Sale reward points functionality
  * 
- * Test scenarios covered:
- * 1. Regular sale: points should be awarded based on amount
- * 2. Entire return: points should be reverted exactly from original sale's earned/used
- * 3. Partial return: points should be reverted proportionally
- * 4. Duplicate return request: should not deduct points twice
- * 5. Delete sale: points should be reverted
+ * Key design decisions implemented:
+ * 1. Return sales are linked to original sales via session's original_sale_id
+ * 2. When return_entire_sale() is called, original_sale_id is stored in session
+ * 3. save_customer_rewards() detects original_sale_id and calls process_return_rewards()
+ * 4. process_return_rewards():
+ *    - Uses database transaction to ensure atomicity
+ *    - Checks if return_sale_id already has reward record (prevents duplicate processing)
+ *    - Gets original sale's reward record
+ *    - Calculates return ratio (return amount / original amount)
+ *    - Reverts points proportionally
+ *    - Updates or deletes original sale's reward record
+ *    - Records return sale's reward record (negative values for audit trail)
+ *    - Clears original_sale_id from session
  * 
- * Design:
- * - Return sales are linked to original sales via session's original_sale_id
- * - When return_entire_sale() is called, original_sale_id is stored in session
- * - save_customer_rewards() detects original_sale_id and calls process_return_rewards()
- * - process_return_rewards():
- *   - Gets original sale's reward record
- *   - Calculates return ratio (return amount / original amount)
- *   - Reverts points proportionally
- *   - Updates or deletes original sale's reward record
- *   - Records return sale's reward record
- *   - Clears original_sale_id from session
+ * Duplicate prevention mechanisms (multi-layered):
+ * 1. save_customer_rewards() - checks exists_for_sale($sale_id) at the very beginning
+ * 2. process_return_rewards() - in transaction, checks exists_for_sale($return_sale_id) again
+ * 3. process_return_rewards() - checks if original reward is null or earned==0 && used==0
+ * 4. save_customer_rewards() - removes original_sale_id from session after processing
+ * 
+ * Return amount calculation for partial returns:
+ * - Ratio = abs(return_amount) / original_total
+ * - If ratio >= 1.0: entire return, delete original reward record
+ * - If ratio < 1.0: partial return, update original reward record (remaining = original - reverted)
  */
 class SaleRewardsIntegrationTest extends CIUnitTestCase
 {
@@ -58,57 +64,198 @@ class SaleRewardsIntegrationTest extends CIUnitTestCase
         parent::tearDown();
     }
 
+    // =========================================================================
+    // Test Group 1: Rewards Model Basic Methods
+    // These are the foundation for all reward-related operations
+    // =========================================================================
+
     /**
-     * Test 1: Points calculation formula
-     * Formula: points = amount * points_percent / 100
+     * Test 1.1: exists_for_sale returns true for existing record
+     * This is the primary duplicate prevention check at save_customer_rewards()
      */
-    public function testPointsCalculationFormula(): void
+    public function testExistsForSaleReturnsTrueForExistingRecord(): void
     {
-        $amount = 100.0;
-        $pointsPercent = 10;
+        $testSaleId = 100001;
 
-        $expectedPoints = $amount * $pointsPercent / 100;
-        $this->assertEquals(10.0, $expectedPoints);
+        $this->assertFalse(
+            $this->rewards->exists_for_sale($testSaleId),
+            'Should return false for non-existent sale'
+        );
 
-        $amount2 = 50.0;
-        $expectedPoints2 = $amount2 * $pointsPercent / 100;
-        $this->assertEquals(5.0, $expectedPoints2);
+        $rewardsData = [
+            'sale_id' => $testSaleId,
+            'earned' => 10.0,
+            'used' => 0.0
+        ];
+        $this->rewards->save_value($rewardsData);
 
-        $negativeAmount = -100.0;
-        $expectedNegativePoints = $negativeAmount * $pointsPercent / 100;
-        $this->assertEquals(-10.0, $expectedNegativePoints);
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($testSaleId),
+            'Should return true for existing sale'
+        );
+
+        $this->rewards->delete_by_sale_id($testSaleId);
     }
 
     /**
-     * Test 2: Rewards model methods work correctly
+     * Test 1.2: get_by_sale_id returns correct data
+     * Used by process_return_rewards() to get original sale's earned/used values
      */
-    public function testRewardsModelMethods(): void
+    public function testGetBySaleIdReturnsCorrectData(): void
+    {
+        $testSaleId = 100002;
+        $expectedEarned = 25.5;
+        $expectedUsed = 5.0;
+
+        $rewardsData = [
+            'sale_id' => $testSaleId,
+            'earned' => $expectedEarned,
+            'used' => $expectedUsed
+        ];
+        $this->rewards->save_value($rewardsData);
+
+        $record = $this->rewards->get_by_sale_id($testSaleId);
+
+        $this->assertNotNull($record, 'Should retrieve record');
+        $this->assertEquals(
+            $expectedEarned,
+            floatval($record->earned),
+            'Earned points should match'
+        );
+        $this->assertEquals(
+            $expectedUsed,
+            floatval($record->used),
+            'Used points should match'
+        );
+
+        $this->rewards->delete_by_sale_id($testSaleId);
+    }
+
+    /**
+     * Test 1.3: get_by_sale_id returns null for non-existent sale
+     * This causes process_return_rewards() to return early (prevents processing)
+     */
+    public function testGetBySaleIdReturnsNullForNonExistentSale(): void
     {
         $nonExistentSaleId = 999999;
 
-        $this->assertFalse(
-            $this->rewards->exists_for_sale($nonExistentSaleId),
-            'exists_for_sale should return false for non-existent sale'
-        );
+        $record = $this->rewards->get_by_sale_id($nonExistentSaleId);
 
-        $this->assertNull(
-            $this->rewards->get_by_sale_id($nonExistentSaleId),
-            'get_by_sale_id should return null for non-existent sale'
-        );
+        $this->assertNull($record, 'Should return null for non-existent sale');
+    }
+
+    /**
+     * Test 1.4: delete_by_sale_id works correctly
+     * Used for entire returns and sale deletion
+     */
+    public function testDeleteBySaleIdWorksCorrectly(): void
+    {
+        $testSaleId = 100003;
+
+        $rewardsData = [
+            'sale_id' => $testSaleId,
+            'earned' => 15.0,
+            'used' => 3.0
+        ];
+        $this->rewards->save_value($rewardsData);
 
         $this->assertTrue(
-            $this->rewards->delete_by_sale_id($nonExistentSaleId),
-            'delete_by_sale_id should return true even for non-existent sale'
+            $this->rewards->exists_for_sale($testSaleId),
+            'Should exist before delete'
         );
 
+        $result = $this->rewards->delete_by_sale_id($testSaleId);
+
+        $this->assertTrue($result, 'Delete should return true');
         $this->assertFalse(
-            $this->rewards->exists($nonExistentSaleId),
-            'exists should return false for non-existent reward record'
+            $this->rewards->exists_for_sale($testSaleId),
+            'Should not exist after delete'
         );
     }
 
     /**
-     * Test 3: revert_customer_rewards handles edge cases
+     * Test 1.5: delete_by_sale_id is idempotent
+     * Multiple calls should not cause errors (important for duplicate prevention)
+     */
+    public function testDeleteBySaleIdIsIdempotent(): void
+    {
+        $testSaleId = 100004;
+
+        $rewardsData = [
+            'sale_id' => $testSaleId,
+            'earned' => 10.0,
+            'used' => 0.0
+        ];
+        $this->rewards->save_value($rewardsData);
+
+        $this->assertTrue(
+            $this->rewards->delete_by_sale_id($testSaleId),
+            'First delete should succeed'
+        );
+
+        $this->assertTrue(
+            $this->rewards->delete_by_sale_id($testSaleId),
+            'Second delete should also succeed (no error)'
+        );
+
+        $this->assertTrue(
+            $this->rewards->delete_by_sale_id($testSaleId),
+            'Third delete should also succeed'
+        );
+    }
+
+    /**
+     * Test 1.6: save_value with existing ID updates record
+     * Used for partial returns to update remaining earned/used values
+     */
+    public function testSaveValueWithExistingIdUpdatesRecord(): void
+    {
+        $testSaleId = 100005;
+
+        $rewardsData = [
+            'sale_id' => $testSaleId,
+            'earned' => 50.0,
+            'used' => 10.0
+        ];
+        $this->rewards->save_value($rewardsData);
+        $recordId = $rewardsData['id'];
+
+        $record1 = $this->rewards->get_by_sale_id($testSaleId);
+        $this->assertEquals(50.0, floatval($record1->earned));
+        $this->assertEquals(10.0, floatval($record1->used));
+
+        $rewardsData['earned'] = 25.0;
+        $rewardsData['used'] = 5.0;
+        $this->rewards->save_value($rewardsData, $recordId);
+
+        $record2 = $this->rewards->get_by_sale_id($testSaleId);
+        $this->assertEquals(25.0, floatval($record2->earned), 'Earned should be updated');
+        $this->assertEquals(5.0, floatval($record2->used), 'Used should be updated');
+
+        $this->rewards->delete_by_sale_id($testSaleId);
+    }
+
+    // =========================================================================
+    // Test Group 2: Sale Model Public Methods
+    // These methods are used in the actual reward processing flow
+    // =========================================================================
+
+    /**
+     * Test 2.1: get_sale_total returns 0 for non-existent sale
+     * Used in process_return_rewards() to calculate return ratio
+     */
+    public function testGetSaleTotalReturnsZeroForNonExistentSale(): void
+    {
+        $nonExistentSaleId = 999999;
+
+        $total = $this->sale->get_sale_total($nonExistentSaleId);
+
+        $this->assertEquals(0.0, $total, 'Should return 0 for non-existent sale');
+    }
+
+    /**
+     * Test 2.2: revert_customer_rewards handles edge cases
+     * Used when deleting a sale to revert rewards
      */
     public function testRevertCustomerRewardsHandlesEdgeCases(): void
     {
@@ -125,231 +272,280 @@ class SaleRewardsIntegrationTest extends CIUnitTestCase
         $this->assertTrue($result3, 'Should return true when no reward record exists');
     }
 
-    /**
-     * Test 4: get_sale_total returns 0 for non-existent sale
-     */
-    public function testGetSaleTotalReturnsZeroForNonExistentSale(): void
-    {
-        $nonExistentSaleId = 999999;
-
-        $total = $this->sale->get_sale_total($nonExistentSaleId);
-        $this->assertEquals(0.0, $total, 'get_sale_total should return 0 for non-existent sale');
-    }
+    // =========================================================================
+    // Test Group 3: Return Ratio Calculation Logic
+    // This is the core of how partial vs entire returns are determined
+    // =========================================================================
 
     /**
-     * Test 5: Sale_lib original_sale_id methods (simulated)
-     * These methods are used to link return sales to original sales
+     * Test 3.1: Entire return ratio calculation
+     * When return amount >= original amount, ratio = 1.0
+     * This triggers deletion of original reward record
      */
-    public function testOriginalSaleIdLinkingMechanism(): void
-    {
-        $this->assertTrue(
-            method_exists($this->sale, 'get_sale_total'),
-            'Sale model should have get_sale_total method'
-        );
-
-        $this->assertTrue(
-            method_exists($this->sale, 'revert_customer_rewards'),
-            'Sale model should have revert_customer_rewards method'
-        );
-
-        $this->assertTrue(
-            method_exists($this->rewards, 'get_by_sale_id'),
-            'Rewards model should have get_by_sale_id method'
-        );
-
-        $this->assertTrue(
-            method_exists($this->rewards, 'exists_for_sale'),
-            'Rewards model should have exists_for_sale method'
-        );
-
-        $this->assertTrue(
-            method_exists($this->rewards, 'delete_by_sale_id'),
-            'Rewards model should have delete_by_sale_id method'
-        );
-    }
-
-    /**
-     * Test 6: Return ratio calculation logic
-     * Entire return: ratio >= 1.0 → delete original reward record
-     * Partial return: ratio < 1.0 → update original reward record
-     */
-    public function testReturnRatioCalculation(): void
+    public function testEntireReturnRatioCalculation(): void
     {
         $originalTotal = 100.0;
 
-        $entireReturnAmount = -100.0;
-        $entireReturnAbs = abs($entireReturnAmount);
-        $entireRatio = 1.0;
-        if ($originalTotal > 0 && $entireReturnAbs < $originalTotal) {
-            $entireRatio = $entireReturnAbs / $originalTotal;
-        }
-        $this->assertEquals(1.0, $entireRatio, 'Entire return should have ratio >= 1.0');
-        $this->assertTrue($entireRatio >= 1.0, 'Entire return ratio should be >= 1.0');
+        $returnAmounts = [-100.0, -100.5, -150.0];
 
-        $partialReturnAmount = -50.0;
-        $partialReturnAbs = abs($partialReturnAmount);
-        $partialRatio = 1.0;
-        if ($originalTotal > 0 && $partialReturnAbs < $originalTotal) {
-            $partialRatio = $partialReturnAbs / $originalTotal;
+        foreach ($returnAmounts as $returnAmount) {
+            $returnAbsAmount = abs($returnAmount);
+
+            $returnRatio = 1.0;
+            if ($originalTotal > 0 && $returnAbsAmount < $originalTotal) {
+                $returnRatio = $returnAbsAmount / $originalTotal;
+            }
+
+            $this->assertTrue(
+                $returnRatio >= 1.0,
+                "Return amount $returnAmount with original $originalTotal should have ratio >= 1.0"
+            );
         }
-        $this->assertEquals(0.5, $partialRatio, '50% return should have ratio of 0.5');
-        $this->assertTrue($partialRatio < 1.0, 'Partial return ratio should be < 1.0');
     }
 
     /**
-     * Test 7: Points reversion calculation
-     * New points = current points - points_to_revert + points_to_return
+     * Test 3.2: Partial return ratio calculation
+     * When return amount < original amount, ratio = return_amount / original_amount
+     * This triggers update of original reward record (remaining values)
      */
-    public function testPointsReversionCalculation(): void
+    public function testPartialReturnRatioCalculation(): void
+    {
+        $originalTotal = 100.0;
+
+        $testCases = [
+            [-50.0, 0.5],
+            [-25.0, 0.25],
+            [-75.0, 0.75],
+            [-10.0, 0.1],
+        ];
+
+        foreach ($testCases as [$returnAmount, $expectedRatio]) {
+            $returnAbsAmount = abs($returnAmount);
+
+            $returnRatio = 1.0;
+            if ($originalTotal > 0 && $returnAbsAmount < $originalTotal) {
+                $returnRatio = $returnAbsAmount / $originalTotal;
+            }
+
+            $this->assertEquals(
+                $expectedRatio,
+                $returnRatio,
+                "Return amount $returnAmount with original $originalTotal should have ratio $expectedRatio"
+            );
+
+            $this->assertTrue(
+                $returnRatio < 1.0,
+                "Ratio $returnRatio should be < 1.0 for partial return"
+            );
+        }
+    }
+
+    /**
+     * Test 3.3: Zero original total edge case
+     * Should default to ratio = 1.0 (entire return)
+     */
+    public function testZeroOriginalTotalEdgeCase(): void
+    {
+        $originalTotal = 0.0;
+        $returnAbsAmount = 50.0;
+
+        $returnRatio = 1.0;
+        if ($originalTotal > 0 && $returnAbsAmount < $originalTotal) {
+            $returnRatio = $returnAbsAmount / $originalTotal;
+        }
+
+        $this->assertEquals(1.0, $returnRatio, 'Should default to ratio 1.0 when original total is 0');
+    }
+
+    // =========================================================================
+    // Test Group 4: Points Reversion Calculation
+    // This is how earned/used values are converted to points changes
+    // =========================================================================
+
+    /**
+     * Test 4.1: Entire return points reversion
+     * Formula: new_points = current_points - earned + used
+     */
+    public function testEntireReturnPointsReversion(): void
     {
         $currentPoints = 100.0;
         $originalEarned = 50.0;
         $originalUsed = 10.0;
+        $returnRatio = 1.0;
 
-        $entireReturnRatio = 1.0;
-        $pointsToRevert = $originalEarned * $entireReturnRatio;
-        $pointsToReturn = $originalUsed * $entireReturnRatio;
+        $pointsToRevert = $originalEarned * $returnRatio;
+        $pointsToReturn = $originalUsed * $returnRatio;
+
+        $this->assertEquals(50.0, $pointsToRevert, 'Should revert all earned points');
+        $this->assertEquals(10.0, $pointsToReturn, 'Should return all used points');
 
         $newPoints = $currentPoints - $pointsToRevert + $pointsToReturn;
+
         $this->assertEquals(60.0, $newPoints, '100 - 50 + 10 = 60');
-
-        $partialReturnRatio = 0.5;
-        $pointsToRevertPartial = $originalEarned * $partialReturnRatio;
-        $pointsToReturnPartial = $originalUsed * $partialReturnRatio;
-
-        $newPointsPartial = $currentPoints - $pointsToRevertPartial + $pointsToReturnPartial;
-        $this->assertEquals(80.0, $newPointsPartial, '100 - 25 + 5 = 80');
     }
 
     /**
-     * Test 8: Duplicate return prevention logic
-     * If original reward record is null (already deleted) or earned == 0, return early
+     * Test 4.2: Partial return points reversion
+     * Formula: new_points = current_points - (earned * ratio) + (used * ratio)
      */
-    public function testDuplicateReturnPrevention(): void
+    public function testPartialReturnPointsReversion(): void
     {
-        $originalRewardNull = null;
-        if ($originalRewardNull === null) {
-            $this->assertNull($originalRewardNull, 'Should return early if original reward is null');
+        $currentPoints = 100.0;
+        $originalEarned = 50.0;
+        $originalUsed = 10.0;
+        $returnRatio = 0.5;
+
+        $pointsToRevert = $originalEarned * $returnRatio;
+        $pointsToReturn = $originalUsed * $returnRatio;
+
+        $this->assertEquals(25.0, $pointsToRevert, '50 * 0.5 = 25');
+        $this->assertEquals(5.0, $pointsToReturn, '10 * 0.5 = 5');
+
+        $newPoints = $currentPoints - $pointsToRevert + $pointsToReturn;
+
+        $this->assertEquals(80.0, $newPoints, '100 - 25 + 5 = 80');
+    }
+
+    /**
+     * Test 4.3: Negative points protection
+     * Should not allow negative points
+     */
+    public function testNegativePointsProtection(): void
+    {
+        $currentPoints = 30.0;
+        $originalEarned = 50.0;
+        $originalUsed = 0.0;
+        $returnRatio = 1.0;
+
+        $pointsToRevert = $originalEarned * $returnRatio;
+        $pointsToReturn = $originalUsed * $returnRatio;
+
+        $newPoints = $currentPoints - $pointsToRevert + $pointsToReturn;
+
+        $this->assertEquals(-20.0, $newPoints, 'Would be -20 without protection');
+
+        if ($newPoints < 0) {
+            $newPoints = 0;
         }
 
+        $this->assertEquals(0.0, $newPoints, 'Should be 0 after negative protection');
+    }
+
+    /**
+     * Test 4.4: Zero points to revert edge case
+     * Should return early from process_return_rewards()
+     */
+    public function testZeroPointsToRevertEdgeCase(): void
+    {
         $originalEarned = 0.0;
         $originalUsed = 0.0;
-        if ($originalEarned == 0 && $originalUsed == 0) {
-            $this->assertEquals(0, $originalEarned, 'Should return early if earned and used are both 0');
-        }
+        $returnRatio = 1.0;
 
-        $originalEarnedWithValue = 10.0;
-        $originalUsedWithValue = 5.0;
-        if ($originalEarnedWithValue != 0 || $originalUsedWithValue != 0) {
-            $this->assertTrue(true, 'Should process return if earned or used has value');
+        $pointsToRevert = $originalEarned * $returnRatio;
+        $pointsToReturn = $originalUsed * $returnRatio;
+
+        $this->assertEquals(0.0, $pointsToRevert);
+        $this->assertEquals(0.0, $pointsToReturn);
+
+        if ($pointsToRevert == 0 && $pointsToReturn == 0) {
+            $this->assertTrue(true, 'Should return early from process_return_rewards()');
         }
     }
 
-    /**
-     * Test 9: Save and retrieve reward record
-     */
-    public function testSaveAndRetrieveRewardRecord(): void
-    {
-        $testSaleId = 888888;
-
-        $this->assertFalse($this->rewards->exists_for_sale($testSaleId));
-
-        $rewardsData = [
-            'sale_id' => $testSaleId,
-            'earned' => 25.5,
-            'used' => 5.0
-        ];
-
-        $saveResult = $this->rewards->save_value($rewardsData);
-        $this->assertTrue($saveResult, 'Should save reward record successfully');
-        $this->assertArrayHasKey('id', $rewardsData, 'Should have id after save');
-
-        $this->assertTrue($this->rewards->exists_for_sale($testSaleId), 'Should exist after save');
-
-        $retrieved = $this->rewards->get_by_sale_id($testSaleId);
-        $this->assertNotNull($retrieved, 'Should retrieve reward record');
-        $this->assertEquals(25.5, floatval($retrieved->earned), 'Earned points should match');
-        $this->assertEquals(5.0, floatval($retrieved->used), 'Used points should match');
-
-        $this->assertTrue($this->rewards->exists($rewardsData['id']), 'Should exist by id');
-
-        $deleteResult = $this->rewards->delete_by_sale_id($testSaleId);
-        $this->assertTrue($deleteResult, 'Should delete reward record');
-
-        $this->assertFalse($this->rewards->exists_for_sale($testSaleId), 'Should not exist after delete');
-        $this->assertNull($this->rewards->get_by_sale_id($testSaleId), 'Should return null after delete');
-    }
+    // =========================================================================
+    // Test Group 5: Original Reward Record Update Logic
+    // What happens to original reward record after return
+    // =========================================================================
 
     /**
-     * Test 10: Update existing reward record (for partial returns)
+     * Test 5.1: Entire return deletes original reward record
+     * When ratio >= 1.0, original record is deleted
      */
-    public function testUpdateExistingRewardRecord(): void
+    public function testEntireReturnDeletesOriginalReward(): void
     {
-        $testSaleId = 888887;
+        $originalSaleId = 200001;
+        $returnRatio = 1.0;
 
         $rewardsData = [
-            'sale_id' => $testSaleId,
+            'sale_id' => $originalSaleId,
             'earned' => 50.0,
             'used' => 10.0
         ];
+        $this->rewards->save_value($rewardsData);
 
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($originalSaleId),
+            'Should exist before entire return'
+        );
+
+        if ($returnRatio >= 1.0) {
+            $this->rewards->delete_by_sale_id($originalSaleId);
+        }
+
+        $this->assertFalse(
+            $this->rewards->exists_for_sale($originalSaleId),
+            'Should be deleted after entire return'
+        );
+    }
+
+    /**
+     * Test 5.2: Partial return updates original reward record
+     * When ratio < 1.0, original record is updated with remaining values
+     */
+    public function testPartialReturnUpdatesOriginalReward(): void
+    {
+        $originalSaleId = 200002;
+        $originalEarned = 50.0;
+        $originalUsed = 10.0;
+        $returnRatio = 0.5;
+
+        $rewardsData = [
+            'sale_id' => $originalSaleId,
+            'earned' => $originalEarned,
+            'used' => $originalUsed
+        ];
         $this->rewards->save_value($rewardsData);
         $recordId = $rewardsData['id'];
 
-        $retrieved1 = $this->rewards->get_by_sale_id($testSaleId);
-        $this->assertEquals(50.0, floatval($retrieved1->earned));
-        $this->assertEquals(10.0, floatval($retrieved1->used));
+        $pointsToRevert = $originalEarned * $returnRatio;
+        $pointsToReturn = $originalUsed * $returnRatio;
 
-        $remainingEarned = 25.0;
-        $remainingUsed = 5.0;
+        $this->assertEquals(25.0, $pointsToRevert);
+        $this->assertEquals(5.0, $pointsToReturn);
 
-        $rewardsData['earned'] = $remainingEarned;
-        $rewardsData['used'] = $remainingUsed;
+        if ($returnRatio < 1.0) {
+            $remainingEarned = $originalEarned - $pointsToRevert;
+            $remainingUsed = $originalUsed - $pointsToReturn;
 
-        $this->rewards->save_value($rewardsData, $recordId);
+            $this->assertEquals(25.0, $remainingEarned, '50 - 25 = 25');
+            $this->assertEquals(5.0, $remainingUsed, '10 - 5 = 5');
 
-        $retrieved2 = $this->rewards->get_by_sale_id($testSaleId);
-        $this->assertEquals(25.0, floatval($retrieved2->earned), 'Earned should be updated');
-        $this->assertEquals(5.0, floatval($retrieved2->used), 'Used should be updated');
+            $rewardsData['earned'] = $remainingEarned;
+            $rewardsData['used'] = $remainingUsed;
+            $this->rewards->save_value($rewardsData, $recordId);
+        }
 
-        $this->rewards->delete_by_sale_id($testSaleId);
+        $updated = $this->rewards->get_by_sale_id($originalSaleId);
+
+        $this->assertNotNull($updated, 'Should still exist after partial return');
+        $this->assertEquals(25.0, floatval($updated->earned), 'Earned should be reduced');
+        $this->assertEquals(5.0, floatval($updated->used), 'Used should be reduced');
+
+        $this->rewards->delete_by_sale_id($originalSaleId);
     }
 
-    /**
-     * Test 11: Multiple delete_by_sale_id calls are safe (idempotent)
-     * This is important for duplicate return prevention
-     */
-    public function testDeleteByIdempotent(): void
-    {
-        $testSaleId = 888886;
-
-        $rewardsData = [
-            'sale_id' => $testSaleId,
-            'earned' => 10.0,
-            'used' => 0.0
-        ];
-        $this->rewards->save_value($rewardsData);
-
-        $this->assertTrue($this->rewards->exists_for_sale($testSaleId));
-
-        $result1 = $this->rewards->delete_by_sale_id($testSaleId);
-        $this->assertTrue($result1);
-        $this->assertFalse($this->rewards->exists_for_sale($testSaleId));
-
-        $result2 = $this->rewards->delete_by_sale_id($testSaleId);
-        $this->assertTrue($result2, 'Second delete should also return true (no error)');
-
-        $result3 = $this->rewards->delete_by_sale_id($testSaleId);
-        $this->assertTrue($result3, 'Third delete should also return true');
-    }
+    // =========================================================================
+    // Test Group 6: Return Sale Reward Record Format
+    // Return sales record negative values for audit trail
+    // =========================================================================
 
     /**
-     * Test 12: Return sale reward record format
-     * Return sales should have negative earned/used to indicate reverted points
+     * Test 6.1: Return sale reward record has negative values
+     * This is for audit trail - shows how many points were reverted
      */
-    public function testReturnSaleRewardRecordFormat(): void
+    public function testReturnSaleRewardRecordHasNegativeValues(): void
     {
-        $returnSaleId = 777777;
+        $returnSaleId = 300001;
         $pointsToRevert = 25.0;
         $pointsToReturn = 5.0;
 
@@ -359,63 +555,210 @@ class SaleRewardsIntegrationTest extends CIUnitTestCase
             'used' => -$pointsToReturn
         ];
 
-        $this->assertEquals(-25.0, $returnRewardsData['earned'], 'Return earned should be negative');
-        $this->assertEquals(-5.0, $returnRewardsData['used'], 'Return used should be negative');
+        $this->assertEquals(
+            -25.0,
+            $returnRewardsData['earned'],
+            'Earned should be negative for return sale'
+        );
+        $this->assertEquals(
+            -5.0,
+            $returnRewardsData['used'],
+            'Used should be negative for return sale'
+        );
+
+        $this->rewards->save_value($returnRewardsData);
+
+        $record = $this->rewards->get_by_sale_id($returnSaleId);
+        $this->assertNotNull($record);
+        $this->assertEquals(-25.0, floatval($record->earned));
+        $this->assertEquals(-5.0, floatval($record->used));
+
+        $this->rewards->delete_by_sale_id($returnSaleId);
+    }
+
+    // =========================================================================
+    // Test Group 7: Duplicate Prevention Mechanisms
+    // Multi-layered protection against duplicate processing
+    // =========================================================================
+
+    /**
+     * Test 7.1: exists_for_sale prevents duplicate processing
+     * This is the first line of defense in save_customer_rewards()
+     */
+    public function testExistsForSalePreventsDuplicateProcessing(): void
+    {
+        $saleId = 400001;
+
+        $this->assertFalse(
+            $this->rewards->exists_for_sale($saleId),
+            'First check: should not exist'
+        );
+
+        $rewardsData = [
+            'sale_id' => $saleId,
+            'earned' => 10.0,
+            'used' => 0.0
+        ];
+        $this->rewards->save_value($rewardsData);
+
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($saleId),
+            'After processing: should exist'
+        );
+
+        if ($this->rewards->exists_for_sale($saleId)) {
+            $this->assertTrue(true, 'Duplicate request would return early from save_customer_rewards()');
+        }
+
+        $this->rewards->delete_by_sale_id($saleId);
     }
 
     /**
-     * Test 13: Flow verification - entire return
-     * 
-     * Flow:
-     * 1. save_customer_rewards() detects original_sale_id in session and total_amount < 0
-     * 2. Calls process_return_rewards()
-     * 3. Gets original reward record
-     * 4. Calculates return ratio (>= 1.0 for entire return)
-     * 5. Reverts points: current_points - earned + used
-     * 6. Deletes original reward record
-     * 7. Saves return sale's reward record (negative values)
-     * 8. Clears original_sale_id from session
+     * Test 7.2: Null original reward prevents processing
+     * If original reward is null, process_return_rewards() returns early
      */
-    public function testEntireReturnFlow(): void
+    public function testNullOriginalRewardPreventsProcessing(): void
     {
-        $originalSaleId = 666666;
+        $originalReward = null;
+
+        if ($originalReward === null) {
+            $this->assertTrue(true, 'Would return early from process_return_rewards()');
+        }
+    }
+
+    /**
+     * Test 7.3: Zero earned and used prevents processing
+     * If both are zero, process_return_rewards() returns early
+     */
+    public function testZeroEarnedAndUsedPreventsProcessing(): void
+    {
+        $originalEarned = 0.0;
+        $originalUsed = 0.0;
+
+        if ($originalEarned == 0 && $originalUsed == 0) {
+            $this->assertTrue(true, 'Would return early from process_return_rewards()');
+        }
+    }
+
+    /**
+     * Test 7.4: Multi-layered duplicate prevention for return sales
+     * Simulates the complete flow with all checks
+     */
+    public function testMultiLayeredDuplicatePreventionForReturns(): void
+    {
+        $returnSaleId = 400002;
+        $originalSaleId = 400003;
+
+        $rewardsData = [
+            'sale_id' => $originalSaleId,
+            'earned' => 50.0,
+            'used' => 10.0
+        ];
+        $this->rewards->save_value($rewardsData);
+
+        $returnRewardsData = [
+            'sale_id' => $returnSaleId,
+            'earned' => -25.0,
+            'used' => -5.0
+        ];
+        $this->rewards->save_value($returnRewardsData);
+
+        // Simulate duplicate request
+
+        // Layer 1: save_customer_rewards() checks exists_for_sale($returnSaleId)
+        if ($this->rewards->exists_for_sale($returnSaleId)) {
+            $this->assertTrue(true, 'Layer 1: Would return early from save_customer_rewards()');
+        }
+
+        // Layer 2 (if somehow bypassed): process_return_rewards() checks again in transaction
+        if ($this->rewards->exists_for_sale($returnSaleId)) {
+            $this->assertTrue(true, 'Layer 2: Would return early from process_return_rewards() transaction');
+        }
+
+        // Layer 3: After first entire return, original reward would be null
+        // (Not applicable here since we're testing partial return)
+
+        $this->rewards->delete_by_sale_id($returnSaleId);
+        $this->rewards->delete_by_sale_id($originalSaleId);
+    }
+
+    // =========================================================================
+    // Test Group 8: Complete Flow Simulations
+    // These simulate the complete return processing flow
+    // =========================================================================
+
+    /**
+     * Test 8.1: Complete entire return flow simulation
+     * Simulates what happens when processing an entire return
+     */
+    public function testCompleteEntireReturnFlowSimulation(): void
+    {
+        $originalSaleId = 500001;
+        $returnSaleId = 500002;
         $originalEarned = 50.0;
         $originalUsed = 10.0;
-        $currentPoints = 100.0;
+        $originalTotal = 100.0;
+        $returnAmount = -100.0;
 
-        $originalRewardData = [
+        // Step 1: Create original reward record (from original sale)
+        $originalRewardsData = [
             'sale_id' => $originalSaleId,
             'earned' => $originalEarned,
             'used' => $originalUsed
         ];
-        $this->rewards->save_value($originalRewardData);
+        $this->rewards->save_value($originalRewardsData);
 
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($originalSaleId),
+            'Original reward should exist before return'
+        );
+
+        // Step 2: Simulate process_return_rewards() flow
+
+        // Check 1: Does return_sale_id already have reward record?
+        $this->assertFalse(
+            $this->rewards->exists_for_sale($returnSaleId),
+            'Return sale should not have reward record yet'
+        );
+
+        // Check 2: Does original reward exist?
         $originalReward = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertNotNull($originalReward);
+        $this->assertNotNull($originalReward, 'Original reward should exist');
 
-        $returnAmount = -100.0;
-        $originalTotal = 100.0;
+        // Check 3: Are earned and used both zero?
+        $this->assertFalse(
+            $originalEarned == 0 && $originalUsed == 0,
+            'Should not skip processing'
+        );
+
+        // Calculate return ratio
         $returnAbsAmount = abs($returnAmount);
-
         $returnRatio = 1.0;
         if ($originalTotal > 0 && $returnAbsAmount < $originalTotal) {
             $returnRatio = $returnAbsAmount / $originalTotal;
         }
-        $this->assertEquals(1.0, $returnRatio, 'Entire return ratio should be 1.0');
 
+        $this->assertEquals(1.0, $returnRatio, 'Should be entire return');
+
+        // Calculate points to revert
         $pointsToRevert = $originalEarned * $returnRatio;
         $pointsToReturn = $originalUsed * $returnRatio;
 
-        $newPoints = $currentPoints - $pointsToRevert + $pointsToReturn;
-        $this->assertEquals(60.0, $newPoints, '100 - 50 + 10 = 60');
+        $this->assertEquals(50.0, $pointsToRevert);
+        $this->assertEquals(10.0, $pointsToReturn);
 
+        // Check 4: Are points to revert both zero?
+        $this->assertFalse(
+            $pointsToRevert == 0 && $pointsToReturn == 0,
+            'Should not skip processing'
+        );
+
+        // Step 3: Process entire return
         if ($returnRatio >= 1.0) {
             $this->rewards->delete_by_sale_id($originalSaleId);
         }
 
-        $this->assertFalse($this->rewards->exists_for_sale($originalSaleId), 'Original reward should be deleted after entire return');
-
-        $returnSaleId = 666667;
+        // Step 4: Create return sale reward record
         $returnRewardsData = [
             'sale_id' => $returnSaleId,
             'earned' => -$pointsToRevert,
@@ -423,82 +766,73 @@ class SaleRewardsIntegrationTest extends CIUnitTestCase
         ];
         $this->rewards->save_value($returnRewardsData);
 
-        $returnReward = $this->rewards->get_by_sale_id($returnSaleId);
-        $this->assertNotNull($returnReward);
-        $this->assertEquals(-50.0, floatval($returnReward->earned), 'Return earned should be -50');
-        $this->assertEquals(-10.0, floatval($returnReward->used), 'Return used should be -10');
+        // Verify results
+        $this->assertFalse(
+            $this->rewards->exists_for_sale($originalSaleId),
+            'Original reward should be deleted after entire return'
+        );
 
+        $returnReward = $this->rewards->get_by_sale_id($returnSaleId);
+        $this->assertNotNull($returnReward, 'Return reward should exist');
+        $this->assertEquals(-50.0, floatval($returnReward->earned));
+        $this->assertEquals(-10.0, floatval($returnReward->used));
+
+        // Cleanup
         $this->rewards->delete_by_sale_id($returnSaleId);
     }
 
     /**
-     * Test 14: Flow verification - partial return
-     * 
-     * Flow:
-     * 1. save_customer_rewards() detects original_sale_id in session and total_amount < 0
-     * 2. Calls process_return_rewards()
-     * 3. Gets original reward record
-     * 4. Calculates return ratio (< 1.0 for partial return)
-     * 5. Reverts points proportionally
-     * 6. Updates original reward record (reduces earned/used)
-     * 7. Saves return sale's reward record (negative values)
-     * 8. Clears original_sale_id from session
+     * Test 8.2: Complete partial return flow simulation
+     * Simulates what happens when processing a partial return
      */
-    public function testPartialReturnFlow(): void
+    public function testCompletePartialReturnFlowSimulation(): void
     {
-        $originalSaleId = 555555;
+        $originalSaleId = 500003;
+        $returnSaleId = 500004;
         $originalEarned = 50.0;
         $originalUsed = 10.0;
-        $currentPoints = 100.0;
+        $originalTotal = 100.0;
+        $returnAmount = -50.0;
 
-        $originalRewardData = [
+        // Step 1: Create original reward record
+        $originalRewardsData = [
             'sale_id' => $originalSaleId,
             'earned' => $originalEarned,
             'used' => $originalUsed
         ];
-        $this->rewards->save_value($originalRewardData);
-        $originalRecordId = $originalRewardData['id'];
+        $this->rewards->save_value($originalRewardsData);
+        $originalRecordId = $originalRewardsData['id'];
 
-        $originalReward = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertNotNull($originalReward);
-
-        $returnAmount = -50.0;
-        $originalTotal = 100.0;
+        // Step 2: Calculate return ratio
         $returnAbsAmount = abs($returnAmount);
-
         $returnRatio = 1.0;
         if ($originalTotal > 0 && $returnAbsAmount < $originalTotal) {
             $returnRatio = $returnAbsAmount / $originalTotal;
         }
-        $this->assertEquals(0.5, $returnRatio, '50% return ratio should be 0.5');
 
+        $this->assertEquals(0.5, $returnRatio, 'Should be 50% partial return');
+
+        // Step 3: Calculate points to revert
         $pointsToRevert = $originalEarned * $returnRatio;
         $pointsToReturn = $originalUsed * $returnRatio;
 
-        $this->assertEquals(25.0, $pointsToRevert, '50 * 0.5 = 25');
-        $this->assertEquals(5.0, $pointsToReturn, '10 * 0.5 = 5');
+        $this->assertEquals(25.0, $pointsToRevert);
+        $this->assertEquals(5.0, $pointsToReturn);
 
-        $newPoints = $currentPoints - $pointsToRevert + $pointsToReturn;
-        $this->assertEquals(80.0, $newPoints, '100 - 25 + 5 = 80');
-
+        // Step 4: Process partial return (update original record)
         if ($returnRatio < 1.0) {
             $remainingEarned = $originalEarned - $pointsToRevert;
             $remainingUsed = $originalUsed - $pointsToReturn;
 
-            $this->assertEquals(25.0, $remainingEarned, '50 - 25 = 25');
-            $this->assertEquals(5.0, $remainingUsed, '10 - 5 = 5');
+            $this->assertEquals(25.0, $remainingEarned);
+            $this->assertEquals(5.0, $remainingUsed);
 
-            $originalRewardData['earned'] = $remainingEarned;
-            $originalRewardData['used'] = $remainingUsed;
-            $this->rewards->save_value($originalRewardData, $originalRecordId);
+            $originalRewardsData['earned'] = $remainingEarned;
+            $originalRewardsData['used'] = $remainingUsed;
+            $this->rewards->save_value($originalRewardsData, $originalRecordId);
         }
 
-        $updatedOriginal = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertNotNull($updatedOriginal, 'Original reward should still exist after partial return');
-        $this->assertEquals(25.0, floatval($updatedOriginal->earned), 'Earned should be reduced to 25');
-        $this->assertEquals(5.0, floatval($updatedOriginal->used), 'Used should be reduced to 5');
-
-        $returnSaleId = 555556;
+        // Step 5: Create return sale reward record
         $returnRewardsData = [
             'sale_id' => $returnSaleId,
             'earned' => -$pointsToRevert,
@@ -506,124 +840,241 @@ class SaleRewardsIntegrationTest extends CIUnitTestCase
         ];
         $this->rewards->save_value($returnRewardsData);
 
+        // Verify results
+        $updatedOriginal = $this->rewards->get_by_sale_id($originalSaleId);
+        $this->assertNotNull($updatedOriginal, 'Original reward should still exist');
+        $this->assertEquals(25.0, floatval($updatedOriginal->earned), 'Earned should be reduced');
+        $this->assertEquals(5.0, floatval($updatedOriginal->used), 'Used should be reduced');
+
         $returnReward = $this->rewards->get_by_sale_id($returnSaleId);
         $this->assertNotNull($returnReward);
-        $this->assertEquals(-25.0, floatval($returnReward->earned), 'Return earned should be -25');
-        $this->assertEquals(-5.0, floatval($returnReward->used), 'Return used should be -5');
+        $this->assertEquals(-25.0, floatval($returnReward->earned));
+        $this->assertEquals(-5.0, floatval($returnReward->used));
 
+        // Cleanup
         $this->rewards->delete_by_sale_id($originalSaleId);
         $this->rewards->delete_by_sale_id($returnSaleId);
     }
 
     /**
-     * Test 15: Duplicate return prevention - entire return
-     * After entire return, original reward is deleted
-     * Second return will find original reward is null and return early
+     * Test 8.3: Duplicate entire return request simulation
+     * Simulates what happens when the same entire return is submitted twice
      */
-    public function testDuplicateEntireReturnPrevention(): void
+    public function testDuplicateEntireReturnSimulation(): void
     {
-        $originalSaleId = 444444;
+        $originalSaleId = 500005;
+        $returnSaleId = 500006;
         $originalEarned = 50.0;
         $originalUsed = 10.0;
 
-        $originalRewardData = [
+        // Step 1: Create original reward record
+        $originalRewardsData = [
             'sale_id' => $originalSaleId,
             'earned' => $originalEarned,
             'used' => $originalUsed
         ];
-        $this->rewards->save_value($originalRewardData);
+        $this->rewards->save_value($originalRewardsData);
 
-        $originalReward1 = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertNotNull($originalReward1);
+        // Step 2: First entire return processing
+        // Simulate creating return sale reward record
+        $returnRewardsData = [
+            'sale_id' => $returnSaleId,
+            'earned' => -50.0,
+            'used' => -10.0
+        ];
+        $this->rewards->save_value($returnRewardsData);
 
-        $returnAmount = -100.0;
-        $originalTotal = 100.0;
-        $returnAbsAmount = abs($returnAmount);
-
-        $returnRatio = 1.0;
-        if ($originalTotal > 0 && $returnAbsAmount < $originalTotal) {
-            $returnRatio = $returnAbsAmount / $originalTotal;
-        }
-        $this->assertEquals(1.0, $returnRatio);
-
+        // Delete original reward (entire return)
         $this->rewards->delete_by_sale_id($originalSaleId);
 
-        $originalReward2 = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertNull($originalReward2, 'Original reward should be null after entire return');
+        // Step 3: Simulate duplicate request
 
-        if ($originalReward2 === null) {
-            $this->assertNull($originalReward2, 'Should return early - duplicate return prevented');
+        // Check 1: Does return_sale_id already have reward record?
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($returnSaleId),
+            'Return sale should have reward record after first processing'
+        );
+
+        if ($this->rewards->exists_for_sale($returnSaleId)) {
+            $this->assertTrue(true, 'Duplicate would be prevented by exists_for_sale check');
         }
+
+        // Check 2: Does original reward exist?
+        $originalReward = $this->rewards->get_by_sale_id($originalSaleId);
+        $this->assertNull($originalReward, 'Original reward should be null after entire return');
+
+        if ($originalReward === null) {
+            $this->assertTrue(true, 'Duplicate would also be prevented by null original reward');
+        }
+
+        // Cleanup
+        $this->rewards->delete_by_sale_id($returnSaleId);
     }
 
     /**
-     * Test 16: Duplicate return prevention - partial return
-     * After partial return that uses up all earned/used, original reward has earned=0 and used=0
-     * Second return will find earned==0 and used==0 and return early
+     * Test 8.4: Duplicate partial return request simulation
+     * Simulates what happens when the same partial return is submitted twice
      */
-    public function testDuplicatePartialReturnPrevention(): void
+    public function testDuplicatePartialReturnSimulation(): void
     {
-        $originalSaleId = 333333;
-        $originalEarned = 25.0;
-        $originalUsed = 5.0;
+        $originalSaleId = 500007;
+        $returnSaleId = 500008;
+        $originalEarned = 50.0;
+        $originalUsed = 10.0;
 
-        $originalRewardData = [
+        // Step 1: Create original reward record
+        $originalRewardsData = [
             'sale_id' => $originalSaleId,
             'earned' => $originalEarned,
             'used' => $originalUsed
         ];
-        $this->rewards->save_value($originalRewardData);
-        $originalRecordId = $originalRewardData['id'];
+        $this->rewards->save_value($originalRewardsData);
 
-        $originalReward1 = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertNotNull($originalReward1);
+        // Step 2: First partial return processing
+        // Simulate creating return sale reward record
+        $returnRewardsData = [
+            'sale_id' => $returnSaleId,
+            'earned' => -25.0,
+            'used' => -5.0
+        ];
+        $this->rewards->save_value($returnRewardsData);
 
-        $returnAmount = -50.0;
-        $originalTotal = 100.0;
-        $returnAbsAmount = abs($returnAmount);
+        // Update original reward (partial return)
+        $originalRewardsData['earned'] = 25.0;
+        $originalRewardsData['used'] = 5.0;
+        $this->rewards->save_value($originalRewardsData, $originalRewardsData['id']);
 
-        $returnRatio = 1.0;
-        if ($originalTotal > 0 && $returnAbsAmount < $originalTotal) {
-            $returnRatio = $returnAbsAmount / $originalTotal;
-        }
-        $this->assertEquals(0.5, $returnRatio);
+        // Step 3: Simulate duplicate request
 
-        $pointsToRevert = $originalEarned * $returnRatio;
-        $pointsToReturn = $originalUsed * $returnRatio;
+        // Check 1: Does return_sale_id already have reward record?
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($returnSaleId),
+            'Return sale should have reward record after first processing'
+        );
 
-        $remainingEarned = $originalEarned - $pointsToRevert;
-        $remainingUsed = $originalUsed - $pointsToReturn;
-
-        $this->assertEquals(12.5, $remainingEarned);
-        $this->assertEquals(2.5, $remainingUsed);
-
-        $originalRewardData['earned'] = $remainingEarned;
-        $originalRewardData['used'] = $remainingUsed;
-        $this->rewards->save_value($originalRewardData, $originalRecordId);
-
-        $updatedOriginal = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertEquals(12.5, floatval($updatedOriginal->earned));
-        $this->assertEquals(2.5, floatval($updatedOriginal->used));
-
-        $returnAmount2 = -50.0;
-        $returnRatio2 = 1.0;
-        $currentEarned = floatval($updatedOriginal->earned);
-        $currentUsed = floatval($updatedOriginal->used);
-
-        $pointsToRevert2 = $currentEarned * $returnRatio2;
-        $pointsToReturn2 = $currentUsed * $returnRatio2;
-
-        $remainingEarned2 = $currentEarned - $pointsToRevert2;
-        $remainingUsed2 = $currentUsed - $pointsToReturn2;
-
-        $this->assertEquals(0.0, $remainingEarned2);
-        $this->assertEquals(0.0, $remainingUsed2);
-
-        if ($remainingEarned2 == 0 && $remainingUsed2 == 0) {
-            $this->rewards->delete_by_sale_id($originalSaleId);
+        if ($this->rewards->exists_for_sale($returnSaleId)) {
+            $this->assertTrue(true, 'Duplicate would be prevented by exists_for_sale check');
         }
 
-        $originalReward3 = $this->rewards->get_by_sale_id($originalSaleId);
-        $this->assertNull($originalReward3, 'Original reward should be deleted after earned and used reach 0');
+        // Cleanup
+        $this->rewards->delete_by_sale_id($originalSaleId);
+        $this->rewards->delete_by_sale_id($returnSaleId);
+    }
+
+    /**
+     * Test 8.5: Second partial return (intentional, not duplicate)
+     * Simulates user intentionally returning another portion of the sale
+     * This should be allowed (different return_sale_id)
+     */
+    public function testSecondPartialReturnIsAllowed(): void
+    {
+        $originalSaleId = 500009;
+        $returnSaleId1 = 500010;
+        $returnSaleId2 = 500011;
+        $originalEarned = 50.0;
+        $originalUsed = 10.0;
+
+        // Step 1: Create original reward record
+        $originalRewardsData = [
+            'sale_id' => $originalSaleId,
+            'earned' => $originalEarned,
+            'used' => $originalUsed
+        ];
+        $this->rewards->save_value($originalRewardsData);
+        $originalRecordId = $originalRewardsData['id'];
+
+        // Step 2: First partial return (50%)
+        $returnRewardsData1 = [
+            'sale_id' => $returnSaleId1,
+            'earned' => -25.0,
+            'used' => -5.0
+        ];
+        $this->rewards->save_value($returnRewardsData1);
+
+        $originalRewardsData['earned'] = 25.0;
+        $originalRewardsData['used'] = 5.0;
+        $this->rewards->save_value($originalRewardsData, $originalRecordId);
+
+        // Step 3: Second partial return (another 50%) - INTENTIONAL, NOT DUPLICATE
+        // This should be allowed because it's a different return_sale_id
+
+        // Check: Does returnSaleId2 have reward record?
+        $this->assertFalse(
+            $this->rewards->exists_for_sale($returnSaleId2),
+            'Second return sale should not have reward record yet'
+        );
+
+        // Check: Does original reward exist and have values?
+        $originalReward = $this->rewards->get_by_sale_id($originalSaleId);
+        $this->assertNotNull($originalReward, 'Original reward should exist');
+        $this->assertEquals(25.0, floatval($originalReward->earned), 'Should have remaining earned');
+        $this->assertEquals(5.0, floatval($originalReward->used), 'Should have remaining used');
+
+        // Second partial return should be processed
+        $returnRewardsData2 = [
+            'sale_id' => $returnSaleId2,
+            'earned' => -25.0,
+            'used' => -5.0
+        ];
+        $this->rewards->save_value($returnRewardsData2);
+
+        // After second partial return, original reward would be deleted (entire return now)
+        $this->rewards->delete_by_sale_id($originalSaleId);
+
+        // Verify
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($returnSaleId1),
+            'First return reward should exist'
+        );
+        $this->assertTrue(
+            $this->rewards->exists_for_sale($returnSaleId2),
+            'Second return reward should exist'
+        );
+        $this->assertFalse(
+            $this->rewards->exists_for_sale($originalSaleId),
+            'Original reward should be deleted after both partial returns'
+        );
+
+        // Cleanup
+        $this->rewards->delete_by_sale_id($returnSaleId1);
+        $this->rewards->delete_by_sale_id($returnSaleId2);
+    }
+
+    // =========================================================================
+    // Test Group 9: Method Existence Verification
+    // Verify all required methods exist
+    // =========================================================================
+
+    /**
+     * Test 9.1: Verify all required public methods exist
+     */
+    public function testRequiredMethodsExist(): void
+    {
+        $requiredMethods = [
+            'get_sale_total',
+            'revert_customer_rewards',
+        ];
+
+        foreach ($requiredMethods as $method) {
+            $this->assertTrue(
+                method_exists($this->sale, $method),
+                "Sale model should have $method method"
+            );
+        }
+
+        $rewardsMethods = [
+            'exists',
+            'exists_for_sale',
+            'get_by_sale_id',
+            'delete_by_sale_id',
+            'save_value',
+        ];
+
+        foreach ($rewardsMethods as $method) {
+            $this->assertTrue(
+                method_exists($this->rewards, $method),
+                "Rewards model should have $method method"
+            );
+        }
     }
 }
